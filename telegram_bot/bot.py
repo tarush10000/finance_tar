@@ -1,0 +1,129 @@
+"""Telegram bot entrypoint (supports both local long polling and Vercel webhook)."""
+
+import logging
+import sys
+from pathlib import Path
+
+from telegram import BotCommand
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
+
+# Ensure project root is on sys.path when executed directly
+ROOT_DIR = Path(__file__).resolve().parents[1]
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from backend.app.config import get_settings
+from backend.app.database.connection import db_manager, get_database
+from backend.app.database.indexes import ensure_indexes
+from telegram_bot.conversations.wizards import build_wizard_handlers
+from telegram_bot.handlers.commands import (
+    cmd_alerts,
+    cmd_compare,
+    cmd_funds,
+    cmd_help,
+    cmd_home,
+    cmd_markets,
+    cmd_portfolio,
+    cmd_price,
+    cmd_reports,
+    cmd_settings,
+    cmd_sips,
+    cmd_start,
+    cmd_stocks,
+    cmd_watchlist,
+    handle_callback,
+)
+from telegram_bot.notifications.dispatcher import deliver_pending_alerts
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+
+async def post_init(application: Application) -> None:
+    db = await db_manager.connect()
+    await ensure_indexes(db)
+    commands = [
+        BotCommand("start", "Initialize bot & main menu"),
+        BotCommand("home", "Return to main menu"),
+        BotCommand("portfolio", "Portfolio overview & XIRR"),
+        BotCommand("stocks", "Stock holdings"),
+        BotCommand("funds", "Mutual fund holdings"),
+        BotCommand("sips", "SIP overview & schedule"),
+        BotCommand("watchlist", "Watched stocks and funds"),
+        BotCommand("markets", "Market session status"),
+        BotCommand("alerts", "View alert rules"),
+        BotCommand("reports", "Generate PDF & CSV reports"),
+        BotCommand("add", "Add a transaction"),
+        BotCommand("addsip", "Create a SIP schedule"),
+        BotCommand("addalert", "Create an alert rule"),
+        BotCommand("price", "Quick stock/fund quote & chart"),
+        BotCommand("compare", "Compare stocks or funds"),
+        BotCommand("settings", "Notification preferences"),
+        BotCommand("help", "Show commands and usage"),
+    ]
+    await application.bot.set_my_commands(commands)
+    logger.info("Telegram bot initialized and commands registered.")
+
+
+async def post_shutdown(application: Application) -> None:
+    await db_manager.close()
+
+
+async def poll_pending_alerts_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    await deliver_pending_alerts(context.bot, get_database())
+
+
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    logger.error("Unhandled Telegram bot error: %s", context.error, exc_info=context.error)
+
+
+def build_telegram_application(token: str, webhook_mode: bool = False) -> Application:
+    """Build and wire all Telegram handlers. Shared by polling and Vercel webhook."""
+    builder = Application.builder().token(token)
+    if not webhook_mode:
+        builder = builder.post_init(post_init).post_shutdown(post_shutdown)
+    app = builder.build()
+
+    for conv in build_wizard_handlers():
+        app.add_handler(conv)
+
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("home", cmd_home))
+    app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("portfolio", cmd_portfolio))
+    app.add_handler(CommandHandler("stocks", cmd_stocks))
+    app.add_handler(CommandHandler("funds", cmd_funds))
+    app.add_handler(CommandHandler("sips", cmd_sips))
+    app.add_handler(CommandHandler("watchlist", cmd_watchlist))
+    app.add_handler(CommandHandler("markets", cmd_markets))
+    app.add_handler(CommandHandler("alerts", cmd_alerts))
+    app.add_handler(CommandHandler("reports", cmd_reports))
+    app.add_handler(CommandHandler("settings", cmd_settings))
+    app.add_handler(CommandHandler("price", cmd_price))
+    app.add_handler(CommandHandler("compare", cmd_compare))
+    app.add_handler(CallbackQueryHandler(handle_callback))
+    app.add_error_handler(error_handler)
+    return app
+
+
+def main() -> None:
+    settings = get_settings()
+    token = settings.resolved_telegram_token
+    if not token:
+        raise RuntimeError(
+            "Telegram bot token is missing. Set telegram_api_key or TELEGRAM_BOT_TOKEN in .env"
+        )
+
+    app = build_telegram_application(token, webhook_mode=False)
+    if app.job_queue:
+        app.job_queue.run_repeating(poll_pending_alerts_job, interval=60, first=15)
+
+    logger.info("Starting Telegram bot long polling...")
+    app.run_polling(drop_pending_updates=True)
+
+
+if __name__ == "__main__":
+    main()
