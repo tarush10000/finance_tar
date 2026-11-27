@@ -433,3 +433,86 @@ async def cron_daily_summary() -> Dict[str, Any]:
     async with bot:
         sent = await send_daily_summary(bot, get_database())
     return {"status": "ok", "sent": sent}
+
+
+# ---------------------------------------------------------------------------
+# Webhook setup helpers (call once after each deployment)
+# ---------------------------------------------------------------------------
+
+
+@router.post("/api/v1/setup/register-webhook")
+async def register_webhook(x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    """Register this deployment's URL as the Telegram webhook.
+
+    Call once after every deploy:
+      POST https://financetar.vercel.app/api/v1/setup/register-webhook
+      X-API-Key: <BACKEND_API_KEY>   (omit header if BACKEND_API_KEY is blank)
+    """
+    import httpx
+
+    settings = get_settings()
+    expected = settings.backend_api_key.strip()
+    if expected and x_api_key != expected:
+        raise HTTPException(status_code=401, detail="Invalid X-API-Key")
+
+    token = settings.resolved_telegram_token
+    if not token:
+        raise HTTPException(status_code=503, detail="Telegram token not configured")
+
+    base = settings.backend_base_url.rstrip("/")
+    webhook_url = f"{base}/api/v1/telegram/webhook"
+
+    payload: Dict[str, Any] = {"url": webhook_url}
+    secret = settings.telegram_webhook_secret.strip()
+    if secret:
+        payload["secret_token"] = secret
+
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.post(
+            f"https://api.telegram.org/bot{token}/setWebhook",
+            json=payload,
+        )
+        result = resp.json()
+
+    return {
+        "webhook_url": webhook_url,
+        "secret_sent": bool(secret),
+        "telegram_response": result,
+    }
+
+
+@router.get("/api/v1/setup/webhook-info")
+async def get_webhook_info() -> Dict[str, Any]:
+    """Check the currently registered Telegram webhook (no auth required)."""
+    import httpx
+
+    settings = get_settings()
+    token = settings.resolved_telegram_token
+    if not token:
+        raise HTTPException(status_code=503, detail="Telegram token not configured")
+
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        resp = await client.get(f"https://api.telegram.org/bot{token}/getWebhookInfo")
+    return resp.json()
+
+
+@router.delete("/api/v1/setup/delete-webhook")
+async def delete_webhook(x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    """Remove the Telegram webhook (useful when switching to long-polling locally)."""
+    import httpx
+
+    settings = get_settings()
+    expected = settings.backend_api_key.strip()
+    if expected and x_api_key != expected:
+        raise HTTPException(status_code=401, detail="Invalid X-API-Key")
+
+    token = settings.resolved_telegram_token
+    if not token:
+        raise HTTPException(status_code=503, detail="Telegram token not configured")
+
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        resp = await client.post(
+            f"https://api.telegram.org/bot{token}/deleteWebhook",
+            json={"drop_pending_updates": False},
+        )
+    return resp.json()
