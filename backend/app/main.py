@@ -10,7 +10,6 @@ from backend.app.api.routes import router
 from backend.app.config import get_settings
 from backend.app.database.connection import db_manager
 from backend.app.database.indexes import ensure_indexes
-from backend.app.scheduler.jobs import SchedulerManager
 
 settings = get_settings()
 logging.basicConfig(
@@ -23,9 +22,14 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     db = await db_manager.connect()
-    await ensure_indexes(db)
+    try:
+        await ensure_indexes(db)
+    except Exception as exc:
+        logger.warning("Index creation skipped or failed: %s", exc)
     scheduler = None
     if not settings.is_vercel:
+        from backend.app.scheduler.jobs import SchedulerManager
+
         scheduler = SchedulerManager(db)
         scheduler.start()
     app.state.scheduler = scheduler

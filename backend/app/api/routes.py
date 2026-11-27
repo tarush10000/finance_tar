@@ -106,6 +106,7 @@ async def health_check() -> Dict[str, Any]:
     return {
         "status": "ok",
         "mongodb_connected": mongo_ok,
+        "mongodb_error": db_manager.last_error,
         "memory_fallback": db_manager.is_memory_fallback,
         "telegram_configured": bool(settings.resolved_telegram_token),
         "indian_stock_api_configured": settings.is_indian_stock_api_configured,

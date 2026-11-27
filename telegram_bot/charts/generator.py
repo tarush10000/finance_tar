@@ -1,7 +1,10 @@
 """Server-side Matplotlib chart generation for Telegram sendPhoto delivery."""
 
 import io
+import os
 from typing import Dict, List, Optional, Tuple
+
+os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
 
 import matplotlib
 

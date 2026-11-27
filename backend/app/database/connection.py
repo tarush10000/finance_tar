@@ -163,9 +163,11 @@ class DatabaseManager:
         self.client: Optional[AsyncIOMotorClient] = None
         self.db: Any = None
         self.is_memory_fallback: bool = False
+        self.last_error: Optional[str] = None
 
     async def connect(self) -> Any:
         settings = get_settings()
+        self.last_error = None
         if not settings.is_mongo_configured:
             logger.warning(
                 "MONGODB_URI is not set. Using in-memory database fallback (data will not persist across restarts)."
@@ -174,16 +176,23 @@ class DatabaseManager:
             self.is_memory_fallback = True
             return self.db
 
-        self.client = AsyncIOMotorClient(
-            settings.mongodb_uri,
-            serverSelectionTimeoutMS=5000,
-        )
-        # Verify connection
-        await self.client.admin.command("ping")
-        self.db = self.client[settings.mongodb_db_name]
-        self.is_memory_fallback = False
-        logger.info("Connected to MongoDB Atlas database: %s", settings.mongodb_db_name)
-        return self.db
+        try:
+            self.client = AsyncIOMotorClient(
+                settings.mongodb_uri,
+                serverSelectionTimeoutMS=5000,
+            )
+            await self.client.admin.command("ping")
+            self.db = self.client[settings.mongodb_db_name]
+            self.is_memory_fallback = False
+            logger.info("Connected to MongoDB Atlas database: %s", settings.mongodb_db_name)
+            return self.db
+        except Exception as exc:
+            logger.error("Failed to connect to MongoDB Atlas (%s). Falling back to memory.", exc)
+            self.last_error = str(exc)
+            self.client = None
+            self.db = InMemoryDatabase()
+            self.is_memory_fallback = True
+            return self.db
 
     async def close(self) -> None:
         if self.client is not None:
