@@ -19,6 +19,18 @@ USER = {"id": CHAT_ID, "is_bot": False, "first_name": "Tester"}
 CHAT = {"id": CHAT_ID, "type": "private", "first_name": "Tester"}
 
 
+def _assert_valid_markdown(text: str) -> None:
+    """Mimic Telegram's legacy-Markdown parser failures (unbalanced _ * ` entities)."""
+    import re
+
+    from telegram.error import BadRequest
+
+    t = re.sub(r"\\.", "", text)          # drop backslash-escaped chars
+    t = re.sub(r"`[^`]*`", "", t)             # code spans may contain anything
+    if t.count("`") % 2 or t.count("*") % 2 or t.count("_") % 2:
+        raise BadRequest("Can't parse entities: can't find end of the entity")
+
+
 class FakeRequest(BaseRequest):
     def __init__(self, log: List[Dict[str, Any]]) -> None:
         self.log = log
@@ -46,6 +58,8 @@ class FakeRequest(BaseRequest):
                 "from": {"id": 999, "is_bot": True, "first_name": "Bot", "username": "test_bot"},
                 "text": params.get("text") or params.get("caption") or "",
             }
+        if params.get("parse_mode") == "Markdown" and name in ("sendMessage", "editMessageText"):
+            _assert_valid_markdown(params.get("text", ""))
         self.log.append({"method": name, **params})
         return 200, json.dumps({"ok": True, "result": result}).encode()
 

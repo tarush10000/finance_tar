@@ -2,7 +2,7 @@
 
 import logging
 
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
 from backend.app.data_sources.zerodha_client import (
@@ -40,13 +40,13 @@ async def cmd_zerodha(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     await update.message.reply_text(
         "🪁 *Zerodha*\n"
         f"Status: {status}\n\n"
-        f"1. Open and log in: {client.login_url}\n"
+        "1. Tap *Log in to Zerodha* below and sign in\n"
         "2. After login you're redirected to your app's redirect URL. Copy that *whole URL* "
         "(or just the `request_token` value).\n"
         "3. Send `/zlogin <url or token>`\n"
         "4. Send /zsync to import your stocks, ETFs and mutual funds.",
         parse_mode="Markdown",
-        disable_web_page_preview=True,
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔑 Log in to Zerodha", url=client.login_url)]]),
     )
 
 

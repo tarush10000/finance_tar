@@ -246,7 +246,7 @@ async def test_zerodha_login_and_sync(monkeypatch, webhook):
     r = await s.say("/zsync")
     assert "/zerodha" in texts(r)  # not logged in yet
     r = await s.say("/zerodha")
-    assert "api_key=key" in texts(r)
+    assert "api_key=key" in str(r[-1]["reply_markup"])  # login link is a button (URLs with _ break Markdown)
     r = await s.say("/zlogin https://127.0.0.1/?status=success&request_token=RT1")
     assert "Logged in" in texts(r)
     r = await s.say("/zsync")
