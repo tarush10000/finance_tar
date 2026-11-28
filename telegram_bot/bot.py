@@ -27,6 +27,7 @@ from telegram_bot.handlers.commands import (
     cmd_portfolio,
     cmd_price,
     cmd_reports,
+    cmd_reset,
     cmd_settings,
     cmd_sips,
     cmd_start,
@@ -116,6 +117,7 @@ def build_telegram_application(token: str, webhook_mode: bool = False) -> Applic
     app.add_handler(CommandHandler("home", cmd_home))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("learn", cmd_learn))
+    app.add_handler(CommandHandler("reset", cmd_reset))
     app.add_handler(CommandHandler("portfolio", cmd_portfolio))
     app.add_handler(CommandHandler("stocks", cmd_stocks))
     app.add_handler(CommandHandler("funds", cmd_funds))

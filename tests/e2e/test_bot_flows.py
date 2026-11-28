@@ -388,3 +388,18 @@ async def test_beginner_friendly_flows():
     r = await s.press(adv)
     assert "Advanced indicators" in texts(r)
     await s.close()
+
+
+@pytest.mark.asyncio
+async def test_reset_clears_everything():
+    s = BotSession()
+    await s.say("/add"); await s.press("wiz_tx_asset:stock"); await s.say("tcs"); await s.press("wiz_tx_type:BUY")
+    await s.say("10"); await s.say("100"); await s.say("today"); await s.press("wiz_tx_charges:skip")
+    await s.press("wiz_tx_confirm:yes")
+    assert "Worth today" in texts(await s.say("/portfolio"))
+    r = await s.say("/reset")
+    assert "reset:confirm" in buttons(r)
+    r = await s.press("reset:confirm")
+    assert "starting fresh" in texts(r)
+    assert "Nothing here yet" in texts(await s.say("/portfolio"))
+    await s.close()

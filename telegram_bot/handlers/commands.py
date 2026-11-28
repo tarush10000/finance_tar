@@ -191,6 +191,23 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(HELP_TEXT, parse_mode="Markdown")
 
 
+async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update):
+        return
+    kb = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("🗑 Yes, delete everything", callback_data="reset:confirm")],
+         [InlineKeyboardButton("Cancel", callback_data="nav:home")]]
+    )
+    await update.message.reply_text(
+        "⚠️ *Start fresh?*\n"
+        "This permanently deletes all your transactions, holdings, SIPs, alerts, "
+        "watchlist and saved prices. Your Zerodha login and settings are kept.\n\n"
+        "This can't be undone.",
+        reply_markup=kb,
+        parse_mode="Markdown",
+    )
+
+
 def _learn_keyboard() -> InlineKeyboardMarkup:
     from telegram_bot.glossary import TERMS
 
@@ -602,6 +619,17 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if data == "nav:home":
         await _edit(query, "🏠 *Main Menu*", reply_markup=home_menu_keyboard(), parse_mode="Markdown")
+        return
+
+    if data == "reset:confirm":
+        from backend.app.services.reset import reset_data
+
+        counts = await reset_data(db)
+        await _edit(
+            query,
+            f"✅ All data cleared ({sum(counts.values())} records). You're starting fresh.\n"
+            "Use /add to record an investment or /zsync to import from Zerodha.",
+        )
         return
 
     if data == "nav:help":
