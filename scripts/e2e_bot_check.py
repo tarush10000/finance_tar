@@ -6,6 +6,8 @@
 
 import asyncio
 import sys
+
+sys.stdout.reconfigure(encoding="utf-8")
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -37,12 +39,12 @@ async def main(webhook: bool) -> int:
     r = await s.press("wiz_tx_asset:stock"); check("/add stock prompt", "ticker" in texts(r), texts(r))
     r = await s.say("tcs"); check("/add resolves TCS via Yahoo", "TCS" in texts(r) and "wiz_tx_type:BUY" in buttons(r), texts(r))
     r = await s.press("wiz_tx_type:BUY"); check("/add type BUY", "quantity" in texts(r), texts(r))
-    r = await s.say("abc"); check("/add rejects bad units", "valid positive" in texts(r), texts(r))
+    r = await s.say("abc"); check("/add rejects bad units", "greater than 0" in texts(r), texts(r))
     r = await s.say("10")
     r = await s.say("2500")
-    r = await s.say("2030-01-01"); check("/add rejects future date", "Invalid date" in texts(r), texts(r))
+    r = await s.say("2030-01-01"); check("/add rejects future date", "look right" in texts(r), texts(r))
     r = await s.say("2026-01-15")
-    r = await s.press("wiz_tx_charges:skip"); check("/add review", "Review Transaction" in texts(r), texts(r))
+    r = await s.press("wiz_tx_charges:skip"); check("/add review", "check before saving" in texts(r), texts(r))
     r = await s.press("wiz_tx_confirm:yes"); check("/add confirm", "Recorded" in texts(r) and "10" in texts(r), texts(r))
 
     # stock by company name -> search results
@@ -93,16 +95,16 @@ async def main(webhook: bool) -> int:
     r = await s.press(sipbtn[0].replace("sip:inst:", "sip:resume:")); check("/sips resume", "ACTIVE" in texts(r), texts(r))
 
     # ---- views
-    r = await s.say("/portfolio"); t = texts(r); check("/portfolio", "Current value" in t and "XIRR" in t, t)
-    check("/portfolio value non-zero", "Current value: `₹0.00`" not in t, t)
+    r = await s.say("/portfolio"); t = texts(r); check("/portfolio", "at a glance" in t and "XIRR" in t, t)
+    check("/portfolio value non-zero", "Worth today: `₹0.00`" not in t, t)
     r = await s.say("/stocks"); t = texts(r); check("/stocks shows holdings", "TCS" in t and "Qty" in t, t)
     r = await s.say("/funds"); t = texts(r); check("/funds shows holdings", "Qty" in t, t)
-    r = await s.press("nav:stocks:0"); check("nav stocks button", "STOCK HOLDINGS" in texts(r), texts(r))
+    r = await s.press("nav:stocks:0"); check("nav stocks button", "Your stocks" in texts(r), texts(r))
     r = await s.press("nav:sips"); check("nav sips button", "SIP SCHEDULES" in texts(r), texts(r))
 
     # ---- /price, watchlist, charts
     r = await s.say("/price RELIANCE"); t = texts(r)
-    check("/price auto-registers + detail", "RELIANCE" in t and "52W range" in t and "RSI" in t, t)
+    check("/price auto-registers + detail", "RELIANCE" in t and "1-year range" in t, t)
     for kind in ("price:stock_nse_reliance:6M", "tech:stock_nse_reliance:6M", "drawdown:stock_nse_reliance:1Y"):
         r2 = await s.press("chart:" + kind); check(f"chart {kind.split(':')[0]}", r2[-1]["method"] == "sendPhoto", texts(r2))
     r = await s.press("watch:add:stock_nse_reliance"); check("watch add", "watchlist" in texts(r))
@@ -115,7 +117,7 @@ async def main(webhook: bool) -> int:
     r = await s.press("chart:portfolio_history"); check("history chart handled", r[-1]["method"] in ("sendPhoto", "sendMessage"), texts(r))
 
     # ---- /addalert
-    r = await s.say("/addalert"); check("/addalert start", "Enter a stock" in texts(r), texts(r))
+    r = await s.say("/addalert"); check("/addalert start", "Which stock or fund" in texts(r), texts(r))
     r = await s.say("TCS"); check("/addalert instrument", "wiz_al_cond:price_above" in buttons(r), texts(r))
     r = await s.press("wiz_al_cond:price_above"); check("/addalert condition", "Enter the price" in texts(r), texts(r))
     r = await s.say("-5"); check("/addalert rejects bad threshold", "valid positive" in texts(r), texts(r))
@@ -125,7 +127,7 @@ async def main(webhook: bool) -> int:
     await s.say("/addalert"); await s.say("INFY"); await s.press("wiz_al_cond:new_52w_high")
     await s.press("wiz_al_freq:MARKET_SESSION"); r = await s.press("wiz_al_rep:ONCE")
     check("/addalert no-threshold rule", "created" in texts(r), texts(r))
-    r = await s.say("/alerts"); check("/alerts lists rules", "price_above" in texts(r) and "new_52w_high" in texts(r), texts(r))
+    r = await s.say("/alerts"); check("/alerts lists rules", "goes above" in texts(r) and "1-year high" in texts(r), texts(r))
     rule = [b for b in buttons(r) if b.startswith("alert:disable:")][0]
     r = await s.press(rule); check("alert disable", "disabled" in texts(r), texts(r))
     rule_id = rule.split(":")[-1]

@@ -161,17 +161,26 @@ async def _pick_instrument(update: Update) -> Optional[Instrument]:
 async def add_tx_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     if not await _authorized(update):
         return ConversationHandler.END
+    if update.callback_query:
+        await update.callback_query.answer()
     context.user_data["wizard"] = {}
     kb = InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("📈 Stock", callback_data="wiz_tx_asset:stock"),
+                InlineKeyboardButton("📈 Stock / ETF", callback_data="wiz_tx_asset:stock"),
                 InlineKeyboardButton("🏦 Mutual Fund", callback_data="wiz_tx_asset:mutual_fund"),
             ],
             CANCEL_ROW,
         ]
     )
-    await update.message.reply_text("What do you want to add?", reply_markup=kb)
+    await update.effective_message.reply_text(
+        "➕ *Record an investment you made*\n"
+        "I'll ask a few simple questions (about 1 minute). Nothing is saved until you confirm.\n"
+        "_You can send /cancel at any time._\n\n"
+        "What did you buy?",
+        reply_markup=kb,
+        parse_mode="Markdown",
+    )
     return TX_ASSET_TYPE
 
 
@@ -181,9 +190,9 @@ async def add_tx_asset_type(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     asset_type = query.data.split(":")[1]
     _wiz(context)["asset_type"] = "stock" if asset_type == "stock" else "mf"
     prompt = (
-        "Enter the stock ticker or company name (e.g. `RELIANCE`, `TCS`, `tata motors`):"
+        "Type the company name or ticker (e.g. `RELIANCE`, `TCS`, `tata motors`). ETFs like `NIFTYBEES` work too:"
         if asset_type == "stock"
-        else "Enter the mutual fund scheme code or name (e.g. `119551` or `parag parikh flexi`):"
+        else "Type the fund name (e.g. `parag parikh flexi`) or its scheme code. Pick the *Direct – Growth* version if unsure:"
     )
     await query.edit_message_text(prompt, parse_mode="Markdown")
     return TX_INSTRUMENT
@@ -252,25 +261,54 @@ def _positive_decimal(raw: str) -> Optional[Decimal]:
 async def add_tx_units(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     units = _positive_decimal(update.message.text)
     if units is None:
-        await update.message.reply_text("Please enter a valid positive number for units:")
+        await update.message.reply_text("Please enter a number greater than 0 (e.g. 10 or 42.5):")
         return TX_UNITS
     wiz = _wiz(context)
     wiz["units"] = str(units)
-    what = "dividend per unit/share" if wiz.get("tx_type") == "DIVIDEND" else "price / NAV per unit"
-    await update.message.reply_text(f"Enter {what} in INR (e.g. `1470.50`):", parse_mode="Markdown")
+    rows = []
+    # offer today's market price as a one-tap answer
+    inst = await InstrumentResolver(get_database()).repo.get_by_id(wiz.get("instrument_id", ""))
+    if inst and wiz.get("tx_type") != "DIVIDEND":
+        try:
+            from backend.app.ingestion.data_service import MarketDataService
+
+            q = await MarketDataService(get_database()).get_latest_quote(inst)
+            if q.price > 0:
+                wiz["latest_price"] = str(round(q.price, 4))
+                rows.append([InlineKeyboardButton(f"Use today's price ₹{q.price:,.2f}", callback_data="wiz_tx_price:latest")])
+        except Exception:
+            pass
+    if wiz.get("tx_type") == "DIVIDEND":
+        what = "How much dividend did you get *per share/unit*, in ₹?"
+    elif wiz.get("asset_type") == "mf":
+        what = "At what *NAV* (price per unit) did you buy, in ₹? You'll find it in your fund statement or app."
+    else:
+        what = "At what *price per share* did you buy, in ₹?"
+    await update.message.reply_text(
+        what, reply_markup=InlineKeyboardMarkup(rows) if rows else None, parse_mode="Markdown"
+    )
     return TX_PRICE
+
+
+async def _ask_date(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton(f"Today ({today_ist().strftime('%d %b')})", callback_data="wiz_tx_date:today")]])
+    await _reply(update, "On which date? Tap *Today* or type it as `YYYY-MM-DD` (e.g. `2026-01-15`).", reply_markup=kb, parse_mode="Markdown")
+    return TX_DATE
 
 
 async def add_tx_price(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     price = _positive_decimal(update.message.text)
     if price is None:
-        await update.message.reply_text("Please enter a valid positive number for price/NAV:")
+        await update.message.reply_text("Please enter a number greater than 0 (e.g. 1470.50):")
         return TX_PRICE
     _wiz(context)["price"] = str(price)
-    await update.message.reply_text(
-        f"Enter date (`YYYY-MM-DD`) or type `today` ({today_ist().isoformat()}):", parse_mode="Markdown"
-    )
-    return TX_DATE
+    return await _ask_date(update, context)
+
+
+async def add_tx_price_latest(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    await update.callback_query.answer()
+    _wiz(context)["price"] = _wiz(context).get("latest_price", "0")
+    return await _ask_date(update, context)
 
 
 def _parse_date(raw: str) -> Optional[str]:
@@ -284,17 +322,27 @@ def _parse_date(raw: str) -> Optional[str]:
     return d.isoformat() if d <= today_ist() else None
 
 
+async def _ask_charges(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("No charges / Skip", callback_data="wiz_tx_charges:skip")]])
+    await _reply(update, "Any brokerage or other charges in ₹? (Tap Skip if none or you don't know.)", reply_markup=kb)
+    return TX_CHARGES
+
+
 async def add_tx_date(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     tx_date = _parse_date(update.message.text)
     if tx_date is None:
         await update.message.reply_text(
-            "Invalid date (use `YYYY-MM-DD` or `today`; future dates aren't allowed):", parse_mode="Markdown"
+            "That date doesn't look right. Use `YYYY-MM-DD` (e.g. `2026-01-15`) and not a future date:", parse_mode="Markdown"
         )
         return TX_DATE
     _wiz(context)["date"] = tx_date
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("Skip (₹0)", callback_data="wiz_tx_charges:skip")]])
-    await update.message.reply_text("Enter brokerage/charges in INR (or tap Skip):", reply_markup=kb)
-    return TX_CHARGES
+    return await _ask_charges(update, context)
+
+
+async def add_tx_date_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    await update.callback_query.answer()
+    _wiz(context)["date"] = today_ist().isoformat()
+    return await _ask_charges(update, context)
 
 
 async def _tx_show_review(update: Update, context: ContextTypes.DEFAULT_TYPE, charges: Decimal) -> int:
@@ -302,7 +350,7 @@ async def _tx_show_review(update: Update, context: ContextTypes.DEFAULT_TYPE, ch
     wiz["charges"] = str(charges)
     total = (Decimal(wiz["units"]) * Decimal(wiz["price"])) + charges
     summary = (
-        f"🧾 *Review Transaction*\n"
+        f"🧾 *Please check before saving*\n"
         f"Instrument: `{wiz['instrument_label']}`\n"
         f"Type: `{wiz['tx_type']}`\n"
         f"Units: `{wiz['units']}`\n"
@@ -372,9 +420,12 @@ async def add_tx_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 async def add_alert_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     if not await _authorized(update):
         return ConversationHandler.END
+    if update.callback_query:
+        await update.callback_query.answer()
     context.user_data["wizard"] = {"chat_id": update.effective_chat.id}
-    await update.message.reply_text(
-        "Enter a stock ticker/name or mutual fund scheme code for the alert (e.g. `RELIANCE` or `119551`):",
+    await update.effective_message.reply_text(
+        "⏰ *Set a price alert*\nI'll message you when something happens, so you don't have to keep checking.\n\n"
+        "Which stock or fund? Type its name or ticker (e.g. `RELIANCE`, `tata motors`, or a fund name).",
         parse_mode="Markdown",
     )
     return AL_INSTRUMENT
@@ -510,9 +561,13 @@ async def add_alert_repeat(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 async def add_sip_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     if not await _authorized(update):
         return ConversationHandler.END
+    if update.callback_query:
+        await update.callback_query.answer()
     context.user_data["wizard"] = {"asset_type": "mf"}
-    await update.message.reply_text(
-        "Enter the mutual fund scheme code or name (e.g. `119551` or `parag parikh flexi`):", parse_mode="Markdown"
+    await update.effective_message.reply_text(
+        "🔄 *Record a SIP* (a fixed amount invested in a fund regularly)\n\n"
+        "Which mutual fund? Type its name (e.g. `parag parikh flexi`) or scheme code.",
+        parse_mode="Markdown",
     )
     return SIP_INSTRUMENT
 
@@ -646,7 +701,7 @@ def build_wizard_handlers(persistent: bool = False) -> list[ConversationHandler]
     common: Dict[str, Any] = dict(fallbacks=fallbacks, allow_reentry=True, persistent=persistent)
 
     tx_conv = ConversationHandler(
-        entry_points=[CommandHandler("add", add_tx_start)],
+        entry_points=[CommandHandler("add", add_tx_start), CallbackQueryHandler(add_tx_start, pattern="^menu:add$")],
         states={
             TX_ASSET_TYPE: [CallbackQueryHandler(add_tx_asset_type, pattern="^wiz_tx_asset:")],
             TX_INSTRUMENT: [
@@ -655,8 +710,14 @@ def build_wizard_handlers(persistent: bool = False) -> list[ConversationHandler]
             ],
             TX_TYPE: [CallbackQueryHandler(add_tx_type, pattern="^wiz_tx_type:")],
             TX_UNITS: [MessageHandler(_text(), add_tx_units)],
-            TX_PRICE: [MessageHandler(_text(), add_tx_price)],
-            TX_DATE: [MessageHandler(_text(), add_tx_date)],
+            TX_PRICE: [
+                CallbackQueryHandler(add_tx_price_latest, pattern="^wiz_tx_price:latest$"),
+                MessageHandler(_text(), add_tx_price),
+            ],
+            TX_DATE: [
+                CallbackQueryHandler(add_tx_date_today, pattern="^wiz_tx_date:today$"),
+                MessageHandler(_text(), add_tx_date),
+            ],
             TX_CHARGES: [
                 CallbackQueryHandler(add_tx_charges_skip, pattern="^wiz_tx_charges:skip$"),
                 MessageHandler(_text(), add_tx_charges),
@@ -667,7 +728,7 @@ def build_wizard_handlers(persistent: bool = False) -> list[ConversationHandler]
         **common,
     )
     alert_conv = ConversationHandler(
-        entry_points=[CommandHandler("addalert", add_alert_start)],
+        entry_points=[CommandHandler("addalert", add_alert_start), CallbackQueryHandler(add_alert_start, pattern="^menu:addalert$")],
         states={
             AL_INSTRUMENT: [
                 CallbackQueryHandler(add_alert_pick, pattern="^wiz_pick:"),
@@ -682,7 +743,7 @@ def build_wizard_handlers(persistent: bool = False) -> list[ConversationHandler]
         **common,
     )
     sip_conv = ConversationHandler(
-        entry_points=[CommandHandler("addsip", add_sip_start)],
+        entry_points=[CommandHandler("addsip", add_sip_start), CallbackQueryHandler(add_sip_start, pattern="^menu:addsip$")],
         states={
             SIP_INSTRUMENT: [
                 CallbackQueryHandler(add_sip_pick, pattern="^wiz_pick:"),

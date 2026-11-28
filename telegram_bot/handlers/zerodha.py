@@ -115,6 +115,8 @@ async def cmd_zsync(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         lines.append("Stocks/ETFs updated: " + ", ".join(esc(x) for x in report["equity"][:20]))
     if report["mf"]:
         lines.append("Funds updated: " + ", ".join(esc(x) for x in report["mf"][:20]))
+    if report.get("removed"):
+        lines.append("Removed stale positions: " + ", ".join(esc(x) for x in report["removed"]))
     if report["unmatched"]:
         lines.append("⚠️ Not imported: " + "; ".join(esc(x) for x in report["unmatched"][:10]))
     lines.append("Use /portfolio, /stocks or /funds to review.")

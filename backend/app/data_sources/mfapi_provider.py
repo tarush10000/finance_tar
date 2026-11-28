@@ -103,13 +103,18 @@ class MfapiProvider(MarketDataProvider):
         navs.sort(key=lambda x: x.date)
         return navs
 
-    async def get_scheme_meta(self, scheme_code: str) -> Dict[str, Any]:
+    async def get_scheme_latest(self, scheme_code: str) -> Dict[str, Any]:
+        """Return {'meta': {...incl. isin_growth/isin_div_reinvestment}, 'nav': float|None}."""
         await self.rate_limiter.acquire()
         async with httpx.AsyncClient(timeout=15.0) as client:
             resp = await client.get(f"{self.BASE_URL}/mf/{scheme_code}/latest")
             resp.raise_for_status()
             payload = resp.json()
-        return payload.get("meta") or {}
+        data = payload.get("data") or []
+        return {"meta": payload.get("meta") or {}, "nav": float(data[0]["nav"]) if data else None}
+
+    async def get_scheme_meta(self, scheme_code: str) -> Dict[str, Any]:
+        return (await self.get_scheme_latest(scheme_code))["meta"]
 
     async def get_instruments(self, query: Optional[str] = None) -> List[Dict[str, Any]]:
         if not query:

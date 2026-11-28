@@ -11,21 +11,30 @@ def home_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("📊 Portfolio", callback_data="nav:portfolio"),
-                InlineKeyboardButton("📈 Stocks", callback_data="nav:stocks:0"),
+                InlineKeyboardButton("📊 My portfolio", callback_data="nav:portfolio"),
+                InlineKeyboardButton("➕ Add investment", callback_data="menu:add"),
             ],
             [
-                InlineKeyboardButton("🏦 Mutual Funds", callback_data="nav:funds:0"),
+                InlineKeyboardButton("📈 Stocks & ETFs", callback_data="nav:stocks:0"),
+                InlineKeyboardButton("🏦 Mutual funds", callback_data="nav:funds:0"),
+            ],
+            [
                 InlineKeyboardButton("🔄 SIPs", callback_data="nav:sips"),
+                InlineKeyboardButton("🔎 Check a price", callback_data="menu:price"),
+            ],
+            [
+                InlineKeyboardButton("⏰ Set alert", callback_data="menu:addalert"),
+                InlineKeyboardButton("🔔 My alerts", callback_data="nav:alerts"),
+            ],
+            [
+                InlineKeyboardButton("📚 Learn", callback_data="learn:menu"),
+                InlineKeyboardButton("❓ Help", callback_data="nav:help"),
             ],
             [
                 InlineKeyboardButton("👀 Watchlist", callback_data="nav:watchlist"),
-                InlineKeyboardButton("🔔 Alerts", callback_data="nav:alerts"),
-            ],
-            [
                 InlineKeyboardButton("📄 Reports", callback_data="nav:reports"),
-                InlineKeyboardButton("⚙️ Settings", callback_data="nav:settings"),
             ],
+            [InlineKeyboardButton("⚙️ Settings", callback_data="nav:settings")],
         ]
     )
 
@@ -47,6 +56,9 @@ def portfolio_keyboard() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton("🔄 Refresh", callback_data="nav:portfolio"),
+                InlineKeyboardButton("❓ What do these mean?", callback_data="learn:menu"),
+            ],
+            [
                 InlineKeyboardButton("🏠 Home", callback_data="nav:home"),
             ],
         ]
@@ -88,7 +100,10 @@ def asset_detail_keyboard(instrument_id: str, is_stock: bool) -> InlineKeyboardM
             InlineKeyboardButton("1Y", callback_data=f"chart:{chart_type}:{instrument_id}:1Y"),
         ],
         [
-            InlineKeyboardButton("📊 Technicals", callback_data=f"chart:tech:{instrument_id}:6M"),
+            InlineKeyboardButton("🔬 Advanced indicators", callback_data=f"asset:adv:{instrument_id}"),
+            InlineKeyboardButton("📊 Technical chart", callback_data=f"chart:tech:{instrument_id}:6M"),
+        ],
+        [
             InlineKeyboardButton("📉 Drawdown", callback_data=f"chart:drawdown:{instrument_id}:1Y"),
         ],
         [

@@ -62,6 +62,37 @@ PERIOD_DAYS = {
 }
 
 
+STATUS_PLAIN = {
+    "LIVE": "live prices",
+    "DELAYED": "slightly delayed prices",
+    "LAST_CLOSE": "last market-close prices",
+    "STALE": "older prices (couldn't refresh)",
+    "UNAVAILABLE": "no price data",
+}
+
+
+def describe_rule(rule: Any, symbol: str) -> str:
+    """Plain-English sentence for an alert rule."""
+    t = rule.rule_type.value
+    th = rule.threshold
+    pc = rule.threshold_percent
+    sym = esc(symbol)
+    table = {
+        "price_above": f"{sym} goes above ₹{th:,.2f}" if th is not None else "",
+        "price_below": f"{sym} falls below ₹{th:,.2f}" if th is not None else "",
+        "daily_rise": f"{sym} rises {pc:g}% or more in a day" if pc is not None else "",
+        "daily_fall": f"{sym} falls {pc:g}% or more in a day" if pc is not None else "",
+        "drawdown_from_peak": f"{sym} is {pc:g}% or more below its 1-year high" if pc is not None else "",
+        "rsi_below": f"{sym} has fallen a lot recently (RSI below {th:g})" if th is not None else "",
+        "rsi_above": f"{sym} has rallied a lot recently (RSI above {th:g})" if th is not None else "",
+        "new_52w_high": f"{sym} hits a new 1-year high",
+        "new_52w_low": f"{sym} hits a new 1-year low",
+        "ma_crossover": f"{sym} short-term trend turns above its medium-term trend",
+        "nav_movement": f"{sym} NAV moves {pc:g}% or more" if pc is not None else "",
+    }
+    return table.get(t) or f"{sym}: {t}"
+
+
 def _is_authorized(update: Update) -> bool:
     allowed = get_settings().allowed_chat_id_list
     if not allowed:
@@ -71,22 +102,37 @@ def _is_authorized(update: Update) -> bool:
 
 
 async def _format_portfolio_text() -> str:
-    summary = await PortfolioService(get_database()).get_portfolio_summary()
-    xirr_str = f"{summary['xirr_pct']}%" if summary.get("xirr_pct") is not None else "N/A"
-    return (
-        f"📊 *YOUR PORTFOLIO*\n"
-        f"As of: `{summary['as_of']}`\n"
-        f"Data status: `{summary['data_status']}`\n\n"
-        f"Current value: `₹{summary['current_value']:,.2f}`\n"
-        f"Net invested: `₹{summary['net_invested']:,.2f}`\n"
-        f"Unrealized P&L: `₹{summary['unrealized_pnl']:+,.2f}`\n"
-        f"Realized P&L: `₹{summary['realized_pnl']:+,.2f}`\n"
-        f"Return: `{summary['return_pct']:+.2f}%`\n"
-        f"Portfolio XIRR: `{xirr_str}`\n\n"
-        f"*Allocation*\n"
-        f"Stocks: `{summary['stocks_allocation_pct']}%` | Mutual funds: `{summary['funds_allocation_pct']}%`\n"
-        f"Today's change: `{summary['day_change_pct']:+.2f}%`"
+    sm = await PortfolioService(get_database()).get_portfolio_summary()
+    if sm["net_invested"] <= 0 and sm["current_value"] <= 0:
+        return (
+            "📊 *Your investments*\n\nNothing here yet.\n"
+            "Tap *Add investment* to record something you bought, or use /zsync to import from Zerodha."
+        )
+    pnl, ret = sm["unrealized_pnl"], sm["return_pct"]
+    icon = "🟢" if pnl >= 0 else "🔴"
+    word = "Gain" if pnl >= 0 else "Loss"
+    day = sm["day_change_pct"]
+    xirr = (
+        f"About `{sm['xirr_pct']}%` per year (XIRR)"
+        if sm.get("xirr_pct") is not None and sm["net_invested"] > 0
+        else "Not enough history yet"
     )
+    lines = [
+        "📊 *Your investments at a glance*",
+        f"_Based on {STATUS_PLAIN.get(sm['data_status'], sm['data_status'])}, {sm['as_of']}_",
+        "",
+        f"💰 You've put in: `₹{sm['net_invested']:,.2f}`",
+        f"📈 Worth today: `₹{sm['current_value']:,.2f}`",
+        f"{icon} *{word}: ₹{abs(pnl):,.2f} ({ret:+.2f}%)*",
+        "",
+        f"{'▲' if day >= 0 else '▼'} Today: `{day:+.2f}%`",
+        f"📅 Yearly growth rate: {xirr}",
+        f"🥧 Split: Stocks/ETFs `{sm['stocks_allocation_pct']}%` · Mutual funds `{sm['funds_allocation_pct']}%`",
+    ]
+    if abs(sm["realized_pnl"]) > 0:
+        lines.append(f"✅ Profit already booked from sales: `₹{sm['realized_pnl']:+,.2f}`")
+    lines.append("\n_Not sure what a term means? Tap ❓ below._")
+    return "\n".join(lines)
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -95,10 +141,14 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     await BotStateRepository(get_database()).get_or_create(update.effective_chat.id)
     text = (
-        "👋 *Welcome to Investment Monitor*\n"
-        "Personal deterministic tracker for Indian Stocks, Mutual Funds & SIPs.\n\n"
-        f"Your Chat ID: `{update.effective_chat.id}`\n"
-        "Use the menu below or `/help` for commands."
+        "👋 *Welcome!* I help you keep track of your investments in Indian stocks, ETFs and mutual funds, "
+        "and I explain things in plain English.\n\n"
+        "*Getting started*\n"
+        "1️⃣ Tap *➕ Add investment* to record something you bought (or /zerodha to import from Zerodha)\n"
+        "2️⃣ Tap *📊 My portfolio* to see how you're doing\n"
+        "3️⃣ Tap *⏰ Set alert* and I'll message you when a price moves\n\n"
+        "New to investing? Tap *📚 Learn* for simple explanations.\n"
+        "_I only track and explain, I can't buy or sell anything for you, and this isn't financial advice._"
     )
     await update.message.reply_text(text, reply_markup=home_menu_keyboard(), parse_mode="Markdown")
 
@@ -109,29 +159,53 @@ async def cmd_home(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text("🏠 *Main Menu*", reply_markup=home_menu_keyboard(), parse_mode="Markdown")
 
 
+HELP_TEXT = (
+    "📖 *What can I do?*\n\n"
+    "*See how you're doing*\n"
+    "/portfolio — total value, gain or loss\n"
+    "/stocks — your stocks and ETFs\n"
+    "/funds — your mutual funds\n"
+    "/sips — your monthly investments (SIPs)\n\n"
+    "*Add things*\n"
+    "/add — record something you bought or sold\n"
+    "/addsip — record a SIP\n"
+    "/addalert — get a message when a price moves\n"
+    "/zerodha — import everything from Zerodha\n\n"
+    "*Look things up*\n"
+    "/price TCS — price of any stock or fund (try a name, e.g. /price parag parikh)\n"
+    "/compare TCS INFY — which did better over 6 months\n"
+    "/watchlist — things you're just watching\n"
+    "/markets — is the market open? Nifty and Sensex\n\n"
+    "*Learn and manage*\n"
+    "/learn — plain-English explanations of terms\n"
+    "/alerts — your alerts\n"
+    "/reports — download PDF / CSV statements\n"
+    "/settings — notifications\n"
+    "/cancel — stop whatever I'm asking you"
+)
+
+
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_authorized(update):
         return
-    text = (
-        "📖 *Available Commands*\n"
-        "`/start`, `/home` — Main menu\n"
-        "`/portfolio` — Portfolio overview & XIRR\n"
-        "`/stocks` — Stock holdings\n"
-        "`/funds` — Mutual fund holdings\n"
-        "`/sips` — SIP schedules & instalments\n"
-        "`/watchlist` — Monitored assets\n"
-        "`/markets` — Market session status\n"
-        "`/alerts` — Active alert rules\n"
-        "`/reports` — PDF & CSV exports\n"
-        "`/add` — Guided transaction wizard\n"
-        "`/addsip` — Guided SIP wizard\n"
-        "`/addalert` — Guided alert wizard\n"
-        "`/price <SYMBOL>` — Quick quote & chart\n"
-        "`/compare <SYM1> <SYM2>` — Normalized ₹100 comparison\n"
-        "`/zerodha`, `/zlogin`, `/zsync` — Import holdings from Zerodha\n"
-        "`/settings` — Notification preferences"
-    )
-    await update.message.reply_text(text, parse_mode="Markdown")
+    await update.message.reply_text(HELP_TEXT, parse_mode="Markdown")
+
+
+def _learn_keyboard() -> InlineKeyboardMarkup:
+    from telegram_bot.glossary import TERMS
+
+    items = [InlineKeyboardButton(t[0], callback_data=f"learn:{k}") for k, t in TERMS.items()]
+    rows = [items[i : i + 2] for i in range(0, len(items), 2)]
+    rows.append([InlineKeyboardButton("🏠 Home", callback_data="nav:home")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def cmd_learn(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update):
+        return
+    from telegram_bot.glossary import glossary_text
+
+    await update.message.reply_text(glossary_text(), reply_markup=_learn_keyboard(), parse_mode="Markdown")
 
 
 async def cmd_portfolio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -157,7 +231,7 @@ async def _edit(query: Any, text: str, **kwargs: Any) -> None:
 async def _holdings_view(kind: str, page: int = 0) -> Tuple[str, Any]:
     db = get_database()
     inst_type = InstrumentType.STOCK if kind == "stocks" else InstrumentType.MUTUAL_FUND
-    title = "📈 *STOCK HOLDINGS*" if kind == "stocks" else "🏦 *MUTUAL FUND HOLDINGS*"
+    title = "📈 *Your stocks & ETFs*" if kind == "stocks" else "🏦 *Your mutual funds*"
     instruments = await InstrumentRepository(db).list_all(inst_type)
     if not instruments:
         cmd = "stock" if kind == "stocks" else "fund"
@@ -175,7 +249,7 @@ async def _holdings_view(kind: str, page: int = 0) -> Tuple[str, Any]:
             lines.append(
                 f"*{esc(inst.symbol)}* — {esc(inst.company_name[:30])}\n"
                 f"Qty: `{h['units']:g}` | Avg: `₹{h['avg_cost']:,.2f}` | LTP: `₹{h['ltp']:,.2f}`\n"
-                f"P&L: `₹{h['unrealized_pnl']:+,.2f}` (`{h['return_pct']:+.2f}%`)\n"
+                f"{'🟢' if h['unrealized_pnl'] >= 0 else '🔴'} P&L: `₹{h['unrealized_pnl']:+,.2f}` (`{h['return_pct']:+.2f}%`)\n"
             )
         else:
             lines.append(f"*{esc(inst.symbol)}* — {esc(inst.company_name[:30])}\n_not currently held_\n")
@@ -244,28 +318,22 @@ async def _alerts_view() -> Tuple[str, Any]:
     db = get_database()
     rules = await AlertRepository(db).list_rules()
     if not rules:
-        return "No alert rules yet. Use /addalert to create one.", home_menu_keyboard()
+        return "No alerts yet. Tap *Set alert* and I'll message you when a price moves.", home_menu_keyboard()
     inst_repo = InstrumentRepository(db)
-    lines = ["🔔 *ALERT RULES*\n"]
+    lines = ["🔔 *Your alerts*", "_I'll message you when:_", ""]
     rows = []
     for r in rules[:10]:
         inst = await inst_repo.get_by_id(r.instrument_id)
         sym = inst.symbol if inst else r.instrument_id
-        if r.threshold is not None:
-            val = f" {r.threshold:g}"
-        elif r.threshold_percent is not None:
-            val = f" {r.threshold_percent:g}%"
-        else:
-            val = ""
-        lines.append(
-            f"• *{esc(sym)}* `{r.rule_type.value}`{val}\n"
-            f"  `{r.rule_id}` | {'active' if r.active else 'disabled'} | {r.state.value}"
-        )
+        state = "✅ on" if r.active else "⏸ off"
+        once = " (one time)" if r.repeat_mode.value == "ONCE" else ""
+        lines.append(f"• {describe_rule(r, sym)}{once} — {state}")
         rows.append([
-            InlineKeyboardButton(f"😴 Snooze {sym}"[:30], callback_data=f"alert:snooze:{r.rule_id}"),
-            InlineKeyboardButton("🔕 Disable" if r.active else "🔔 Enable", callback_data=f"alert:{'disable' if r.active else 'enable'}:{r.rule_id}"),
+            InlineKeyboardButton(f"😴 Pause 24h: {sym}"[:28], callback_data=f"alert:snooze:{r.rule_id}"),
+            InlineKeyboardButton("🔕 Turn off" if r.active else "🔔 Turn on", callback_data=f"alert:{'disable' if r.active else 'enable'}:{r.rule_id}"),
             InlineKeyboardButton("🗑", callback_data=f"alert:delete:{r.rule_id}"),
         ])
+    rows.append([InlineKeyboardButton("⏰ Add another alert", callback_data="menu:addalert")])
     rows.append([InlineKeyboardButton("🏠 Home", callback_data="nav:home")])
     return "\n".join(lines), InlineKeyboardMarkup(rows)
 
@@ -288,7 +356,7 @@ async def _settings_view(chat_id: int) -> Tuple[str, Any]:
     return text, kb
 
 
-async def _asset_detail_text(inst: Any) -> str:
+async def _asset_detail_text(inst: Any, advanced: bool = False) -> str:
     """Quote + position + 52W range + technical indicators for a stock/fund."""
     db = get_database()
     svc = MarketDataService(db)
@@ -304,7 +372,7 @@ async def _asset_detail_text(inst: Any) -> str:
         label = "Price" if is_stock else "Latest NAV"
         lines.append(f"{label}: `₹{quote.price:,.2f}`{chg}")
         if quote.market_timestamp:
-            lines.append(f"As of: `{quote.market_timestamp.strftime('%d %b %Y')}` | Status: `{quote.freshness.value}`")
+            lines.append(f"As of `{quote.market_timestamp.strftime('%d %b %Y')}` ({STATUS_PLAIN.get(quote.freshness.value, quote.freshness.value)})")
         if not is_stock:
             lines.append("_NAV is published once a day, not intraday._")
     else:
@@ -326,20 +394,38 @@ async def _asset_detail_text(inst: Any) -> str:
     if snap:
         if snap.high_52w and snap.low_52w and quote.price > 0:
             from_high = (quote.price - snap.high_52w) / snap.high_52w * 100.0
-            lines.append(f"52W range: `₹{snap.low_52w:,.2f}` – `₹{snap.high_52w:,.2f}` ({from_high:+.1f}% from high)")
-        smas = [f"{n}: {v:,.1f}" for n, v in (("20", snap.sma_20), ("50", snap.sma_50), ("200", snap.sma_200)) if v]
-        if smas:
-            lines.append("SMA " + " | ".join(smas))
-        if snap.rsi_14 is not None:
-            lines.append(f"RSI(14): `{snap.rsi_14:.1f}`" + (f" | MACD: `{snap.macd:.2f}`" if snap.macd is not None else ""))
+            rng = f"1-year range: `₹{snap.low_52w:,.2f}` to `₹{snap.high_52w:,.2f}`"
+            if from_high > -1:
+                note = "right near its 1-year high"
+            else:
+                note = f"{abs(from_high):.0f}% below its 1-year high"
+            lines.append(f"{rng} — {note}")
+        if advanced:
+            lines.append("")
+            lines.append("*Advanced indicators*")
+            smas = [f"{n}-day `{v:,.1f}`" for n, v in (("20", snap.sma_20), ("50", snap.sma_50), ("200", snap.sma_200)) if v]
+            if smas:
+                lines.append("Average price: " + ", ".join(smas))
+                if snap.sma_200 and quote.price > 0:
+                    lines.append(
+                        "Price is above its 200-day average (long-term trend up)."
+                        if quote.price >= snap.sma_200
+                        else "Price is below its 200-day average (long-term trend weak)."
+                    )
+            if snap.rsi_14 is not None:
+                mood = "rallied a lot recently" if snap.rsi_14 >= 70 else ("fallen a lot recently" if snap.rsi_14 <= 30 else "no extreme recent move")
+                lines.append(f"RSI `{snap.rsi_14:.0f}` — {mood}")
+            if snap.volatility_annual is not None:
+                lines.append(f"Ups and downs (volatility): `{snap.volatility_annual * 100:.0f}%` a year")
+            lines.append("_These are hints about the past, not predictions._")
     holding = await PortfolioService(db).holdings.get_by_instrument(inst.id)
     if holding and float(holding.total_units) > 0 and quote.price > 0:
         units = float(holding.total_units)
         value = units * quote.price
         pnl = value - float(holding.total_invested)
         lines.append(
-            f"\n*Your position*: `{units:g}` units @ avg `₹{float(holding.avg_cost):,.2f}`\n"
-            f"Value: `₹{value:,.2f}` | P&L: `₹{pnl:+,.2f}`"
+            f"\n*You own* `{units:g}` units, bought at an average of `₹{float(holding.avg_cost):,.2f}`\n"
+            f"Worth `₹{value:,.2f}` now → {'🟢 gain' if pnl >= 0 else '🔴 loss'} of `₹{abs(pnl):,.2f}`"
         )
     return "\n".join(lines)
 
@@ -518,6 +604,42 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await _edit(query, "🏠 *Main Menu*", reply_markup=home_menu_keyboard(), parse_mode="Markdown")
         return
 
+    if data == "nav:help":
+        await _edit(query, HELP_TEXT, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Home", callback_data="nav:home")]]), parse_mode="Markdown")
+        return
+
+    if data == "learn:menu":
+        from telegram_bot.glossary import glossary_text
+
+        await _edit(query, glossary_text(), reply_markup=_learn_keyboard(), parse_mode="Markdown")
+        return
+
+    if data.startswith("learn:"):
+        from telegram_bot.glossary import TERMS
+
+        title, body = TERMS.get(data.split(":", 1)[1], ("", ""))
+        if title:
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ All terms", callback_data="learn:menu")]])
+            await _edit(query, f"*{esc(title)}*\n\n{body}", reply_markup=kb, parse_mode="Markdown")
+        return
+
+    if data == "menu:price":
+        await query.message.reply_text(
+            "🔎 Type /price followed by a name or ticker, for example:\n/price TCS\n/price parag parikh\n/price NIFTYBEES"
+        )
+        return
+
+    if data.startswith("asset:adv:"):
+        inst = await InstrumentRepository(db).get_by_id(data.split(":", 2)[2])
+        if inst:
+            await _edit(
+                query,
+                await _asset_detail_text(inst, advanced=True),
+                reply_markup=asset_detail_keyboard(inst.id, inst.type == InstrumentType.STOCK),
+                parse_mode="Markdown",
+            )
+        return
+
     if data == "nav:portfolio":
         await _edit(query, await _format_portfolio_text(), reply_markup=portfolio_keyboard(), parse_mode="Markdown")
         return
@@ -578,7 +700,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     if data.startswith("asset:alert:"):
-        await query.message.reply_text("Use /addalert to create an alert for this asset.")
+        await query.message.reply_text("Tap /addalert and type this stock or fund's name.")
         return
 
     if data.startswith("asset:tx:"):
@@ -621,7 +743,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         elif action == "delete":
             await AlertRepository(db).delete_rule(rule_id)
         # refresh list if the button came from the alerts list
-        if query.message and query.message.text and query.message.text.startswith("🔔 ALERT RULES"):
+        if query.message and query.message.text and query.message.text.startswith("🔔 Your alerts"):
             text, kb = await _alerts_view()
             await _edit(query, text, reply_markup=kb, parse_mode="Markdown")
         return

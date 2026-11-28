@@ -65,6 +65,10 @@ def fake_providers(monkeypatch):
     async def mf_search(self, q):
         return [{"scheme_code": "119551", "scheme_name": "Test Flexi Cap Fund - Direct Plan - Growth", "plan": "Direct", "option": "Growth"}]
 
+    async def latest(self, code):
+        return {"meta": await meta(self, code), "nav": 50.0}
+
+    monkeypatch.setattr(MfapiProvider, "get_scheme_latest", latest)
     monkeypatch.setattr(MfapiProvider, "get_scheme_meta", meta)
     monkeypatch.setattr(MfapiProvider, "get_quote", mf_quote)
     monkeypatch.setattr(MfapiProvider, "get_historical", mf_hist)
@@ -90,10 +94,10 @@ async def test_add_stock_and_sell(webhook):
     await s.say("10")
     await s.say("100")
     r = await s.say("2999-01-01")
-    assert "Invalid date" in texts(r)
+    assert "doesn't look right" in texts(r)
     await s.say("2026-01-15")
     r = await s.press("wiz_tx_charges:skip")
-    assert "Review Transaction" in texts(r)
+    assert "check before saving" in texts(r)
     r = await s.press("wiz_tx_confirm:yes")
     assert "Recorded" in texts(r)
 
@@ -105,7 +109,7 @@ async def test_add_stock_and_sell(webhook):
     r = await s.say("/stocks")
     assert "TCS" in texts(r) and "Qty" in texts(r)
     r = await s.say("/portfolio")
-    assert "Current value: `₹1,100.00`" in texts(r)
+    assert "Worth today: `₹1,100.00`" in texts(r) or "Worth today: `₹1,100" in texts(r)
     await s.close()
 
 
@@ -152,7 +156,7 @@ async def test_addalert_and_menu_buttons(webhook):
     r = await s.press("wiz_al_rep:ONCE")
     assert "created" in texts(r)
     r = await s.say("/alerts")
-    assert "price_above" in texts(r)
+    assert "goes above" in texts(r)
     for nav in ("nav:home", "nav:portfolio", "nav:sips", "nav:watchlist", "nav:alerts", "nav:settings", "nav:reports"):
         r = await s.press(nav)
         assert r[-1]["method"] == "editMessageText", nav
@@ -291,3 +295,96 @@ async def test_zerodha_callback_endpoint(monkeypatch):
     sess = await ZerodhaSessionRepository(db_manager.db).get()
     assert sess["access_token"] == "tok"
     get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_zerodha_mf_picks_growth_by_isin_and_removes_stale(monkeypatch):
+    """Growth vs IDCW variants share a name; ISIN must decide. Earlier wrong matches get cleaned up."""
+    from decimal import Decimal
+
+    from backend.app.database.repositories import HoldingRepository
+    from backend.app.models.schemas import TransactionType
+    from backend.app.services.instrument_resolver import InstrumentResolver
+    from backend.app.services.portfolio_service import PortfolioService
+    from backend.app.services.zerodha_sync import ZerodhaSync
+
+    schemes = {
+        "1": ("HDFC Flexi Cap Fund - Direct Plan - IDCW Option", "ISIN_IDCW", 97.0),
+        "2": ("HDFC Flexi Cap Fund - Direct Plan - Growth Option", "ISIN_GROWTH", 2400.0),
+    }
+
+    async def search(self, q):
+        return [{"scheme_code": c, "scheme_name": v[0], "plan": "Direct", "option": None} for c, v in schemes.items()]
+
+    async def latest(self, code):
+        n, isin, nav = schemes[code]
+        return {"meta": {"scheme_name": n, "isin_growth": isin if "Growth" in n else "other"}, "nav": nav}
+
+    async def meta(self, code):
+        return (await latest(self, code))["meta"]
+
+    monkeypatch.setattr(MfapiProvider, "get_instruments", search)
+    monkeypatch.setattr(MfapiProvider, "get_scheme_latest", latest)
+    monkeypatch.setattr(MfapiProvider, "get_scheme_meta", meta)
+
+    db = db_manager.db
+    resolver = InstrumentResolver(db)
+    svc = PortfolioService(db)
+    # stale position from an earlier buggy sync: the IDCW variant
+    wrong = await resolver.ensure_fund("1")
+    await svc.record_transaction(wrong.id, TransactionType.BUY, "2026-11-01", Decimal("0.6"), Decimal("2429"), source="zerodha_sync")
+
+    class FakeClient:
+        async def holdings(self):
+            return []
+
+        async def mf_holdings(self):
+            return [{"fund": "HDFC Flexi Cap Fund - Direct Plan", "tradingsymbol": "ISIN_GROWTH",
+                     "quantity": 0.6, "average_price": 2430.0, "last_price": 2410.0}]
+
+    report = await ZerodhaSync(db, FakeClient(), resolver).sync()  # type: ignore[arg-type]
+    holds = {h.instrument_id: h for h in await HoldingRepository(db).list_all()}
+    assert Decimal(holds["mf_2"].total_units) == Decimal("0.6")
+    assert Decimal(holds["mf_2"].avg_cost) == Decimal("2430.0000")
+    assert Decimal(holds["mf_1"].total_units) == 0
+    assert report["removed"]
+
+
+@pytest.mark.asyncio
+async def test_beginner_friendly_flows():
+    s = BotSession()
+    r = await s.say("/start")
+    assert "Getting started" in texts(r) and "menu:add" in buttons(r) and "learn:menu" in buttons(r)
+    r = await s.say("/help")
+    assert "What can I do" in texts(r) and "/learn" in texts(r)
+    r = await s.say("/learn")
+    assert "learn:xirr" in buttons(r)
+    r = await s.press("learn:xirr")
+    assert "yearly return" in texts(r).lower()
+    r = await s.say("/portfolio")
+    assert "Nothing here yet" in texts(r)
+
+    # add via the menu button, using one-tap "today" price and date
+    r = await s.press("menu:add")
+    assert "wiz_tx_asset:stock" in buttons(r)
+    await s.press("wiz_tx_asset:stock"); await s.say("tcs"); await s.press("wiz_tx_type:BUY")
+    r = await s.say("10")
+    assert "wiz_tx_price:latest" in buttons(r)
+    r = await s.press("wiz_tx_price:latest")
+    assert "wiz_tx_date:today" in buttons(r)
+    r = await s.press("wiz_tx_date:today")
+    assert "wiz_tx_charges:skip" in buttons(r)
+    await s.press("wiz_tx_charges:skip")
+    r = await s.press("wiz_tx_confirm:yes")
+    assert "Recorded" in texts(r)
+
+    r = await s.say("/portfolio")
+    t = texts(r)
+    assert "at a glance" in t and "You've put in" in t and ("Gain" in t or "Loss" in t)
+
+    r = await s.say("/price TCS")
+    assert "You own" in texts(r) and "Advanced indicators" not in texts(r)
+    adv = [b for b in buttons(r) if b.startswith("asset:adv:")][0]
+    r = await s.press(adv)
+    assert "Advanced indicators" in texts(r)
+    await s.close()

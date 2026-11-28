@@ -64,8 +64,8 @@ class ZerodhaSync:
         if delta > 0:
             # price the adjustment so the combined average cost equals Zerodha's average
             price = (qty * avg - cur_cost) / delta
-            if price <= 0:
-                price = avg
+            if price <= 0 or (avg > 0 and not (avg / 5 <= price <= avg * 5)):
+                price = avg  # ledger cost was inconsistent; don't let rounding blow up the price
             await self.portfolio.record_transaction(
                 inst.id, TransactionType.BUY, today, delta, price.quantize(Decimal("0.0001")),
                 notes="Zerodha sync adjustment", source="zerodha_sync",
@@ -78,7 +78,8 @@ class ZerodhaSync:
         return f"{delta:g}"
 
     async def sync(self) -> Dict[str, Any]:
-        report: Dict[str, Any] = {"equity": [], "etf_or_equity_count": 0, "mf": [], "unmatched": [], "unchanged": 0}
+        synced_ids: set = set()
+        report: Dict[str, Any] = {"removed": [], "equity": [], "etf_or_equity_count": 0, "mf": [], "unmatched": [], "unchanged": 0}
 
         for h in await self.client.holdings():
             qty = Decimal(str(h.get("quantity", 0))) + Decimal(str(h.get("t1_quantity", 0)))
@@ -93,6 +94,7 @@ class ZerodhaSync:
             if not inst:
                 report["unmatched"].append(f"{symbol} (not found on Yahoo)")
                 continue
+            synced_ids.add(inst.id)
             change = await self._reconcile(
                 inst, qty, Decimal(str(h.get("average_price", 0))), Decimal(str(h.get("last_price", 0)))
             )
@@ -112,10 +114,11 @@ class ZerodhaSync:
             qty = Decimal(str(h.get("quantity", 0)))
             if qty <= 0:
                 continue
-            inst = await self._match_fund(h.get("fund", ""))
+            inst = await self._match_fund(h)
             if not inst:
                 report["unmatched"].append(f"MF: {h.get('fund', h.get('tradingsymbol'))}")
                 continue
+            synced_ids.add(inst.id)
             change = await self._reconcile(
                 inst, qty, Decimal(str(h.get("average_price", 0))), Decimal(str(h.get("last_price", 0)))
             )
@@ -123,10 +126,37 @@ class ZerodhaSync:
                 report["mf"].append(f"{inst.company_name[:30]} {change}")
             else:
                 report["unchanged"] += 1
+        await self._remove_stale(synced_ids, report)
         return report
 
-    async def _match_fund(self, fund_name: str) -> Optional[Instrument]:
-        """Map a Zerodha fund name to an MFapi scheme (best name match, Direct/Growth aware)."""
+    async def _remove_stale(self, synced_ids: set, report: Dict[str, Any]) -> None:
+        """Undo positions created purely by earlier syncs that Zerodha no longer reports.
+
+        (e.g. a fund that was matched to the wrong scheme variant in an earlier sync.) Manually
+        entered transactions are never touched; reversals keep the audit trail.
+        """
+        for h in await self.holdings.list_all():
+            if h.instrument_id in synced_ids or Decimal(h.total_units) <= 0:
+                continue
+            txs = await self.portfolio.transactions.list_by_instrument(h.instrument_id)
+            active = [t for t in txs if t.transaction_type != TransactionType.REVERSAL]
+            if active and all(t.source == "zerodha_sync" for t in active):
+                reversed_ids = {t.reversal_of_tx_id for t in txs if t.reversal_of_tx_id}
+                for t in active:
+                    if t.tx_id not in reversed_ids:
+                        await self.portfolio.reverse_transaction(t.tx_id, notes="Zerodha sync: no longer held / mismatched")
+                report["removed"].append(h.name[:35])
+
+    async def _match_fund(self, h: Dict[str, Any]) -> Optional[Instrument]:
+        """Map a Zerodha MF holding to the exact MFapi scheme.
+
+        Zerodha's `tradingsymbol` is the fund ISIN, so match on that (this tells Growth from IDCW
+        variants, which have near-identical names but very different NAVs). Fall back to the name
+        match whose NAV is closest to Zerodha's last price.
+        """
+        fund_name = h.get("fund", "")
+        isin = (h.get("tradingsymbol") or "").strip().upper()
+        last = float(h.get("last_price") or 0)
         if not fund_name:
             return None
         results = await self.resolver.search_funds(fund_name)
@@ -134,15 +164,23 @@ class ZerodhaSync:
             return None
         want = fund_name.lower()
 
-        def score(r: Dict[str, Any]) -> float:
-            name = r["scheme_name"].lower()
-            s = difflib.SequenceMatcher(None, want, name).ratio()
-            for kw in ("direct", "regular", "growth", "idcw"):
-                if (kw in want) == (kw in name):
-                    s += 0.05
-            return s
+        def name_score(r: Dict[str, Any]) -> float:
+            return difflib.SequenceMatcher(None, want, r["scheme_name"].lower()).ratio()
 
-        best = max(results, key=score)
-        if difflib.SequenceMatcher(None, want, best["scheme_name"].lower()).ratio() < 0.6:
-            return None
-        return await self.resolver.ensure_fund(best["scheme_code"], best["scheme_name"])
+        candidates = [r for r in sorted(results, key=name_score, reverse=True)[:12] if name_score(r) >= 0.6]
+        best, best_gap = None, None
+        for r in candidates:
+            try:
+                info = await self.resolver.mfapi.get_scheme_latest(r["scheme_code"])
+            except Exception:
+                continue
+            meta, nav = info["meta"], info["nav"]
+            if isin and isin in (meta.get("isin_growth"), meta.get("isin_div_reinvestment")):
+                return await self.resolver.ensure_fund(r["scheme_code"], r["scheme_name"])
+            if nav and last > 0:
+                gap = abs(nav - last) / last
+                if gap <= 0.05 and (best_gap is None or gap < best_gap):
+                    best, best_gap = r, gap
+        if best:
+            return await self.resolver.ensure_fund(best["scheme_code"], best["scheme_name"])
+        return None

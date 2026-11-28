@@ -21,6 +21,7 @@ from telegram_bot.handlers.commands import (
     cmd_compare,
     cmd_funds,
     cmd_help,
+    cmd_learn,
     cmd_home,
     cmd_markets,
     cmd_portfolio,
@@ -67,7 +68,8 @@ async def post_init(application: Application) -> None:
         BotCommand("zsync", "Import Zerodha holdings, ETFs & funds"),
         BotCommand("compare", "Compare stocks or funds"),
         BotCommand("settings", "Notification preferences"),
-        BotCommand("help", "Show commands and usage"),
+        BotCommand("learn", "Investing terms in plain English"),
+        BotCommand("help", "What can I do?"),
     ]
     await application.bot.set_my_commands(commands)
     logger.info("Telegram bot initialized and commands registered.")
@@ -113,6 +115,7 @@ def build_telegram_application(token: str, webhook_mode: bool = False) -> Applic
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("home", cmd_home))
     app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("learn", cmd_learn))
     app.add_handler(CommandHandler("portfolio", cmd_portfolio))
     app.add_handler(CommandHandler("stocks", cmd_stocks))
     app.add_handler(CommandHandler("funds", cmd_funds))
