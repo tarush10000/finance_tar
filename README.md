@@ -51,5 +51,12 @@ python scripts/e2e_bot_check.py webhook    # Vercel style (fresh app per update)
 docker compose up --build -d
 ```
 
+## Zerodha import (optional)
+Needs a Kite Connect app (paid, https://developers.kite.trade). Set `ZERODHA_API_KEY` / `ZERODHA_API_SECRET`, and set the app's redirect URL to anything you can copy from (e.g. `https://127.0.0.1/`).
+1. `/zerodha` shows the login link. Log in, then copy the redirect URL.
+2. `/zlogin <redirect URL>` stores the session (Kite tokens expire daily, so repeat each day you want to sync).
+3. `/zsync` imports demat holdings (stocks **and ETFs**) and mutual fund holdings. Differences vs. your ledger are recorded as adjusting `zerodha_sync` transactions so quantity and average cost match Zerodha. Holdings not in Zerodha are left alone.
+Kite doesn't expose purchase dates, so imported positions are dated the sync day (XIRR for them is approximate).
+
 ## Notes
 - On Vercel each webhook request is a fresh process, so wizard state (`/add`, `/addsip`, `/addalert`) is persisted in MongoDB (`ptb_state` collection). MongoDB must be configured for wizards to work on Vercel.

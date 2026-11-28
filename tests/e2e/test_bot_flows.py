@@ -171,3 +171,92 @@ async def test_cancel_and_unknown_symbol():
     r = await s.say("/cancel")
     assert "Nothing to cancel" in texts(r)
     await s.close()
+
+
+# ---------------------------------------------------------------------------
+# Zerodha
+# ---------------------------------------------------------------------------
+
+import hashlib  # noqa: E402
+
+import httpx  # noqa: E402
+
+from backend.app.config import get_settings  # noqa: E402
+from backend.app.data_sources.zerodha_client import (  # noqa: E402
+    ZerodhaClient,
+    ZerodhaSessionExpired,
+    extract_request_token,
+)
+
+
+def test_extract_request_token():
+    url = "https://127.0.0.1/?type=login&status=success&request_token=abc123&action=login"
+    assert extract_request_token(url) == "abc123"
+    assert extract_request_token("  abc123 ") == "abc123"
+
+
+@pytest.mark.asyncio
+async def test_zerodha_client_login_and_expiry():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/session/token":
+            body = dict(x.split("=") for x in request.content.decode().split("&"))
+            seen["checksum"] = body["checksum"]
+            return httpx.Response(200, json={"status": "success", "data": {"access_token": "tok", "user_name": "Z"}})
+        seen["auth"] = request.headers.get("authorization")
+        return httpx.Response(403, json={"status": "error", "error_type": "TokenException", "message": "expired"})
+
+    c = ZerodhaClient("key", "secret", transport=httpx.MockTransport(handler))
+    data = await c.exchange_request_token("rt")
+    assert data["access_token"] == "tok"
+    assert seen["checksum"] == hashlib.sha256(b"keyrtsecret").hexdigest()
+    with pytest.raises(ZerodhaSessionExpired):
+        await c.holdings()
+    assert seen["auth"] == "token key:tok"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("webhook", [False, True], ids=["polling", "webhook-fresh-app-per-update"])
+async def test_zerodha_login_and_sync(monkeypatch, webhook):
+    monkeypatch.setenv("ZERODHA_API_KEY", "key")
+    monkeypatch.setenv("ZERODHA_API_SECRET", "secret")
+    get_settings.cache_clear()
+
+    async def exchange(self, rt):
+        assert rt == "RT1"
+        return {"access_token": "tok", "user_name": "Tester"}
+
+    async def holdings(self):
+        assert self.access_token == "tok"
+        return [
+            {"tradingsymbol": "TCS", "exchange": "NSE", "quantity": 4, "t1_quantity": 1, "average_price": 90.0, "last_price": 110.0},
+            {"tradingsymbol": "INFY", "exchange": "NSE", "quantity": 0, "t1_quantity": 0, "average_price": 1, "last_price": 1},
+            {"tradingsymbol": "NOSUCH", "exchange": "NSE", "quantity": 3, "t1_quantity": 0, "average_price": 5, "last_price": 5},
+        ]
+
+    async def mf_holdings(self):
+        return [{"fund": "Test Flexi Cap Fund - Direct Plan - Growth", "quantity": 20.5, "average_price": 40.0, "last_price": 50.0}]
+
+    monkeypatch.setattr(ZerodhaClient, "exchange_request_token", exchange)
+    monkeypatch.setattr(ZerodhaClient, "holdings", holdings)
+    monkeypatch.setattr(ZerodhaClient, "mf_holdings", mf_holdings)
+
+    s = BotSession(webhook_mode=webhook)
+    r = await s.say("/zsync")
+    assert "/zerodha" in texts(r)  # not logged in yet
+    r = await s.say("/zerodha")
+    assert "api_key=key" in texts(r)
+    r = await s.say("/zlogin https://127.0.0.1/?status=success&request_token=RT1")
+    assert "Logged in" in texts(r)
+    r = await s.say("/zsync")
+    t = texts(r)
+    assert "sync complete" in t and "TCS" in t and "NOSUCH" in t
+    r = await s.say("/stocks")
+    assert "Qty: `5`" in texts(r) and "Avg: `₹90.00`" in texts(r)
+    r = await s.say("/funds")
+    assert "Qty: `20.5`" in texts(r)
+    r = await s.say("/zsync")  # idempotent: nothing to adjust the second time
+    assert "Already in sync: `2`" in texts(r)
+    await s.close()
+    get_settings.cache_clear()

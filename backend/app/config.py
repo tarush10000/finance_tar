@@ -39,6 +39,10 @@ class Settings(BaseSettings):
     fyers_redirect_uri: str = Field(default="", alias="FYERS_REDIRECT_URI")
     fyers_access_token: str = Field(default="", alias="FYERS_ACCESS_TOKEN")
 
+    # Zerodha Kite Connect (https://kite.trade) - used to import demat holdings, ETFs and MF holdings
+    zerodha_api_key: str = Field(default="", alias="ZERODHA_API_KEY")
+    zerodha_api_secret: str = Field(default="", alias="ZERODHA_API_SECRET")
+
     # Optional alternatives
     upstox_api_key: str = Field(default="", alias="UPSTOX_API_KEY")
     upstox_api_secret: str = Field(default="", alias="UPSTOX_API_SECRET")
@@ -83,6 +87,10 @@ class Settings(BaseSettings):
                 except ValueError:
                     continue
         return result
+
+    @property
+    def is_zerodha_configured(self) -> bool:
+        return bool(self.zerodha_api_key.strip() and self.zerodha_api_secret.strip())
 
     @property
     def is_fyers_configured(self) -> bool:

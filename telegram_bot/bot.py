@@ -33,6 +33,7 @@ from telegram_bot.handlers.commands import (
     cmd_watchlist,
     handle_callback,
 )
+from telegram_bot.handlers.zerodha import cmd_zerodha, cmd_zlogin, cmd_zsync
 from telegram_bot.notifications.dispatcher import deliver_pending_alerts
 from telegram_bot.persistence import MongoPersistence
 
@@ -62,6 +63,8 @@ async def post_init(application: Application) -> None:
         BotCommand("cancel", "Cancel the current wizard"),
         BotCommand("addalert", "Create an alert rule"),
         BotCommand("price", "Quick stock/fund quote & chart"),
+        BotCommand("zerodha", "Connect Zerodha (login steps)"),
+        BotCommand("zsync", "Import Zerodha holdings, ETFs & funds"),
         BotCommand("compare", "Compare stocks or funds"),
         BotCommand("settings", "Notification preferences"),
         BotCommand("help", "Show commands and usage"),
@@ -121,6 +124,9 @@ def build_telegram_application(token: str, webhook_mode: bool = False) -> Applic
     app.add_handler(CommandHandler("settings", cmd_settings))
     app.add_handler(CommandHandler("price", cmd_price))
     app.add_handler(CommandHandler("compare", cmd_compare))
+    app.add_handler(CommandHandler("zerodha", cmd_zerodha))
+    app.add_handler(CommandHandler("zlogin", cmd_zlogin))
+    app.add_handler(CommandHandler("zsync", cmd_zsync))
     app.add_handler(CommandHandler("cancel", cmd_cancel_idle))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_error_handler(error_handler)

@@ -128,6 +128,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "`/addalert` — Guided alert wizard\n"
         "`/price <SYMBOL>` — Quick quote & chart\n"
         "`/compare <SYM1> <SYM2>` — Normalized ₹100 comparison\n"
+        "`/zerodha`, `/zlogin`, `/zsync` — Import holdings from Zerodha\n"
         "`/settings` — Notification preferences"
     )
     await update.message.reply_text(text, parse_mode="Markdown")
