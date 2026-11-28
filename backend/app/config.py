@@ -32,10 +32,8 @@ class Settings(BaseSettings):
     mongodb_uri: str = Field(default="", alias="MONGODB_URI")
     mongodb_db_name: str = Field(default="investment_monitor", alias="MONGODB_DB_NAME")
 
-    # Indian Stock Market API (https://github.com/0xramm/Indian-Stock-Market-API)
-    indian_stock_api_base_url: str = Field(default="", alias="INDIAN_STOCK_API_BASE_URL")
-
-    # FYERS (Optional alternative)
+    # Stock data comes from Yahoo Finance (yfinance) by default. FYERS is an opt-in alternative.
+    use_fyers: bool = Field(default=False, alias="USE_FYERS")
     fyers_app_id: str = Field(default="", alias="FYERS_APP_ID")
     fyers_secret_key: str = Field(default="", alias="FYERS_SECRET_KEY")
     fyers_redirect_uri: str = Field(default="", alias="FYERS_REDIRECT_URI")
@@ -85,10 +83,6 @@ class Settings(BaseSettings):
                 except ValueError:
                     continue
         return result
-
-    @property
-    def is_indian_stock_api_configured(self) -> bool:
-        return bool(self.indian_stock_api_base_url.strip())
 
     @property
     def is_fyers_configured(self) -> bool:

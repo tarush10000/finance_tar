@@ -12,7 +12,7 @@ from backend.app.cache.memory_cache import RequestDeduplicator, TTLCache
 from backend.app.config import get_settings
 from backend.app.data_sources.base import MarketDataProvider, ProviderError, ProviderNotConfiguredError
 from backend.app.data_sources.fyers_provider import FyersProvider
-from backend.app.data_sources.indian_stock_api_provider import IndianStockApiProvider
+from backend.app.data_sources.yahoo_provider import YahooFinanceProvider
 from backend.app.data_sources.mfapi_provider import MfapiProvider
 from backend.app.database.repositories import (
     InstrumentRepository,
@@ -60,10 +60,10 @@ class MarketDataService:
             self.stock_provider: MarketDataProvider = stock_provider
         elif fyers_provider is not None:
             self.stock_provider = fyers_provider
-        elif settings.is_indian_stock_api_configured or not settings.is_fyers_configured:
-            self.stock_provider = IndianStockApiProvider()
-        else:
+        elif settings.is_fyers_configured and settings.use_fyers:
             self.stock_provider = FyersProvider()
+        else:
+            self.stock_provider = YahooFinanceProvider()
         self.mfapi = mfapi_provider or MfapiProvider()
         self.quote_cache = TTLCache(default_ttl_seconds=60)
         self.dedup = RequestDeduplicator()

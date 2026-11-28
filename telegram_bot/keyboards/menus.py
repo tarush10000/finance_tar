@@ -92,6 +92,10 @@ def asset_detail_keyboard(instrument_id: str, is_stock: bool) -> InlineKeyboardM
             InlineKeyboardButton("📉 Drawdown", callback_data=f"chart:drawdown:{instrument_id}:1Y"),
         ],
         [
+            InlineKeyboardButton("⏰ Add Alert", callback_data=f"asset:alert:{instrument_id}"),
+            InlineKeyboardButton("➕ Add Transaction", callback_data=f"asset:tx:{instrument_id}"),
+        ],
+        [
             InlineKeyboardButton("👀 Watch", callback_data=f"watch:add:{instrument_id}"),
             InlineKeyboardButton("🏠 Home", callback_data="nav:home"),
         ],

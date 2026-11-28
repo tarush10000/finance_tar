@@ -4,7 +4,7 @@ import logging
 import sys
 from pathlib import Path
 
-from telegram import BotCommand
+from telegram import BotCommand, Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
 
 # Ensure project root is on sys.path when executed directly
@@ -34,6 +34,7 @@ from telegram_bot.handlers.commands import (
     handle_callback,
 )
 from telegram_bot.notifications.dispatcher import deliver_pending_alerts
+from telegram_bot.persistence import MongoPersistence
 
 logging.basicConfig(
     level=logging.INFO,
@@ -58,6 +59,7 @@ async def post_init(application: Application) -> None:
         BotCommand("reports", "Generate PDF & CSV reports"),
         BotCommand("add", "Add a transaction"),
         BotCommand("addsip", "Create a SIP schedule"),
+        BotCommand("cancel", "Cancel the current wizard"),
         BotCommand("addalert", "Create an alert rule"),
         BotCommand("price", "Quick stock/fund quote & chart"),
         BotCommand("compare", "Compare stocks or funds"),
@@ -76,18 +78,33 @@ async def poll_pending_alerts_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     await deliver_pending_alerts(context.bot, get_database())
 
 
+async def cmd_cancel_idle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text("Nothing to cancel.")
+
+
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     logger.error("Unhandled Telegram bot error: %s", context.error, exc_info=context.error)
+    if isinstance(update, Update):
+        try:
+            if update.callback_query:
+                await update.callback_query.answer("⚠️ Something went wrong. Please try again.", show_alert=True)
+            elif update.effective_message:
+                await update.effective_message.reply_text("⚠️ Something went wrong. Please try again.")
+        except Exception:  # never let the error handler itself raise
+            pass
 
 
 def build_telegram_application(token: str, webhook_mode: bool = False) -> Application:
     """Build and wire all Telegram handlers. Shared by polling and Vercel webhook."""
     builder = Application.builder().token(token)
-    if not webhook_mode:
+    if webhook_mode:
+        # Serverless: every webhook call is a fresh Application, so wizard state must live in MongoDB.
+        builder = builder.persistence(MongoPersistence(get_database))
+    else:
         builder = builder.post_init(post_init).post_shutdown(post_shutdown)
     app = builder.build()
 
-    for conv in build_wizard_handlers():
+    for conv in build_wizard_handlers(persistent=webhook_mode):
         app.add_handler(conv)
 
     app.add_handler(CommandHandler("start", cmd_start))
@@ -104,6 +121,7 @@ def build_telegram_application(token: str, webhook_mode: bool = False) -> Applic
     app.add_handler(CommandHandler("settings", cmd_settings))
     app.add_handler(CommandHandler("price", cmd_price))
     app.add_handler(CommandHandler("compare", cmd_compare))
+    app.add_handler(CommandHandler("cancel", cmd_cancel_idle))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_error_handler(error_handler)
     return app

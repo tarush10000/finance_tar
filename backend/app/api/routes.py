@@ -109,7 +109,7 @@ async def health_check() -> Dict[str, Any]:
         "mongodb_error": db_manager.last_error,
         "memory_fallback": db_manager.is_memory_fallback,
         "telegram_configured": bool(settings.resolved_telegram_token),
-        "indian_stock_api_configured": settings.is_indian_stock_api_configured,
+        "stock_provider": "fyers" if (settings.is_fyers_configured and settings.use_fyers) else "yahoo",
         "fyers_configured": settings.is_fyers_configured,
         "vercel": settings.is_vercel,
         "timezone": settings.timezone,
@@ -138,13 +138,14 @@ async def register_stock(req: RegisterStockRequest) -> Instrument:
     if existing:
         return existing
     fyers_sym = req.fyers_symbol or f"{req.exchange.upper()}:{req.symbol.upper()}-EQ"
+    from backend.app.data_sources.yahoo_provider import to_yahoo_symbol
     inst = Instrument(
         _id=inst_id,
         type=InstrumentType.STOCK,
         symbol=req.symbol.upper(),
         exchange=req.exchange.upper(),
         company_name=req.company_name,
-        provider_symbols={"fyers": fyers_sym},
+        provider_symbols={"fyers": fyers_sym, "yahoo": to_yahoo_symbol(req.symbol, req.exchange)},
     )
     return await repo.upsert(inst)
 

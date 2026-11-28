@@ -2,9 +2,11 @@
 
 import logging
 from datetime import timedelta
+from decimal import Decimal
 from typing import Any, Dict, Tuple
 
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
 from backend.app.alerts.engine import AlertEngine
@@ -20,7 +22,8 @@ from backend.app.database.repositories import (
     WatchlistRepository,
 )
 from backend.app.ingestion.data_service import MarketDataService
-from backend.app.models.schemas import InstrumentType, WatchlistItem
+from backend.app.models.schemas import AlertState, Instrument, InstrumentType, SipStatus, WatchlistItem
+from backend.app.services.instrument_resolver import InstrumentResolver
 from backend.app.services.portfolio_service import PortfolioService
 from backend.app.utils.market_calendar import today_ist
 from telegram_bot.charts.generator import (
@@ -32,6 +35,7 @@ from telegram_bot.charts.generator import (
     render_price_chart,
     render_technical_chart,
 )
+from telegram_bot.utils import esc
 from telegram_bot.keyboards.menus import (
     asset_detail_keyboard,
     home_menu_keyboard,
@@ -136,71 +140,239 @@ async def cmd_portfolio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await update.message.reply_text(text, reply_markup=portfolio_keyboard(), parse_mode="Markdown")
 
 
-async def cmd_stocks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not _is_authorized(update):
-        return
-    stocks = await InstrumentRepository(get_database()).list_all(InstrumentType.STOCK)
-    if not stocks:
-        await update.message.reply_text("No stocks registered yet. Use `/add` to record a stock transaction.", parse_mode="Markdown")
-        return
-    await update.message.reply_text(
-        "📈 *STOCK HOLDINGS & REGISTRY*",
-        reply_markup=paginated_instruments_keyboard(stocks, "stocks", 0),
-        parse_mode="Markdown",
-    )
+async def _edit(query: Any, text: str, **kwargs: Any) -> None:
+    """edit_message_text that tolerates Telegram's 'message is not modified' error."""
+    try:
+        await query.edit_message_text(text, **kwargs)
+    except BadRequest as exc:
+        if "not modified" not in str(exc).lower():
+            raise
 
 
-async def cmd_funds(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not _is_authorized(update):
-        return
-    funds = await InstrumentRepository(get_database()).list_all(InstrumentType.MUTUAL_FUND)
-    if not funds:
-        await update.message.reply_text("No mutual funds registered yet. Use `/add` to record a fund transaction.", parse_mode="Markdown")
-        return
-    await update.message.reply_text(
-        "🏦 *MUTUAL FUNDS*",
-        reply_markup=paginated_instruments_keyboard(funds, "funds", 0),
-        parse_mode="Markdown",
-    )
+# ---------------------------------------------------------------------------
+# View builders: each returns (text, keyboard) so slash commands and buttons share them
+# ---------------------------------------------------------------------------
+
+async def _holdings_view(kind: str, page: int = 0) -> Tuple[str, Any]:
+    db = get_database()
+    inst_type = InstrumentType.STOCK if kind == "stocks" else InstrumentType.MUTUAL_FUND
+    title = "📈 *STOCK HOLDINGS*" if kind == "stocks" else "🏦 *MUTUAL FUND HOLDINGS*"
+    instruments = await InstrumentRepository(db).list_all(inst_type)
+    if not instruments:
+        cmd = "stock" if kind == "stocks" else "fund"
+        return f"No {cmd}s yet. Use /add to record a transaction.", home_menu_keyboard()
+
+    summary = await PortfolioService(db).get_portfolio_summary()
+    held = {h["instrument_id"]: h for h in summary["holdings"] if h["type"] == inst_type.value}
+    # owned first, then watched/registered-only
+    instruments.sort(key=lambda i: (i.id not in held, i.symbol))
+    start = page * 5
+    lines = [title, ""]
+    for inst in instruments[start : start + 5]:
+        h = held.get(inst.id)
+        if h:
+            lines.append(
+                f"*{esc(inst.symbol)}* — {esc(inst.company_name[:30])}\n"
+                f"Qty: `{h['units']:g}` | Avg: `₹{h['avg_cost']:,.2f}` | LTP: `₹{h['ltp']:,.2f}`\n"
+                f"P&L: `₹{h['unrealized_pnl']:+,.2f}` (`{h['return_pct']:+.2f}%`)\n"
+            )
+        else:
+            lines.append(f"*{esc(inst.symbol)}* — {esc(inst.company_name[:30])}\n_not currently held_\n")
+    return "\n".join(lines), paginated_instruments_keyboard(instruments, kind, page)
 
 
-async def cmd_sips(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not _is_authorized(update):
-        return
+async def _sips_view() -> Tuple[str, Any]:
     svc = PortfolioService(get_database())
     sips = await svc.sips.list_all()
     if not sips:
-        await update.message.reply_text("No SIPs configured. Use `/addsip` to create one.", parse_mode="Markdown")
-        return
+        return "No SIPs configured. Use /addsip to create one.", home_menu_keyboard()
     lines = ["🔄 *SIP SCHEDULES*\n"]
+    rows = []
     for s in sips:
         summ = await svc.get_sip_summary(s)
         xirr = f"{summ['xirr_pct']}%" if summ["xirr_pct"] is not None else "N/A"
         lines.append(
-            f"• *{summ['scheme_name']}* (`{summ['status']}`)\n"
-            f"  ₹{summ['amount']:,.0f} {summ['frequency']} | Allotted: {summ['allotted_count']} | Value: ₹{summ['current_value']:,.2f} | XIRR: {xirr}"
+            f"• *{esc(summ['scheme_name'][:45])}* (`{summ['status']}`)\n"
+            f"  ₹{summ['amount']:,.0f} {summ['frequency']} on day {s.day_of_month}\n"
+            f"  Allotted: {summ['allotted_count']} | Invested: ₹{summ['total_contributed']:,.0f} | "
+            f"Units: {summ['total_units']:g}\n"
+            f"  Value: ₹{summ['current_value']:,.2f} | XIRR: {xirr}"
         )
-    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+        label = s.scheme_name[:18]
+        row = [InlineKeyboardButton(f"➕ Instalment: {label}", callback_data=f"sip:inst:{s.sip_id}")]
+        rows.append(row)
+        if s.status == SipStatus.ACTIVE:
+            rows.append([
+                InlineKeyboardButton("⏸ Pause", callback_data=f"sip:pause:{s.sip_id}"),
+                InlineKeyboardButton("🛑 Cancel", callback_data=f"sip:cancel:{s.sip_id}"),
+            ])
+        elif s.status == SipStatus.PAUSED:
+            rows.append([
+                InlineKeyboardButton("▶️ Resume", callback_data=f"sip:resume:{s.sip_id}"),
+                InlineKeyboardButton("🛑 Cancel", callback_data=f"sip:cancel:{s.sip_id}"),
+            ])
+    rows.append([InlineKeyboardButton("🏠 Home", callback_data="nav:home")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
 
 
-async def cmd_watchlist(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not _is_authorized(update):
-        return
+async def _watchlist_view() -> Tuple[str, Any]:
     db = get_database()
     items = await WatchlistRepository(db).list_all()
     if not items:
-        await update.message.reply_text("Your watchlist is empty. Open any asset and tap *Watch*.", parse_mode="Markdown")
-        return
+        return "Your watchlist is empty. Open any asset (e.g. /price TCS) and tap *Watch*.", home_menu_keyboard()
     inst_repo = InstrumentRepository(db)
     data_svc = MarketDataService(db)
     lines = ["👀 *WATCHLIST*\n"]
+    rows = []
     for item in items:
         inst = await inst_repo.get_by_id(item.instrument_id)
         if not inst:
             continue
         q = await data_svc.get_latest_quote(inst)
-        lines.append(f"• *{inst.symbol}*: `₹{q.price:,.2f}` (`{q.freshness.value}`)")
-    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+        chg = f" ({q.change_pct:+.2f}%)" if q.change_pct is not None else ""
+        lines.append(f"• *{esc(inst.symbol)}*: `₹{q.price:,.2f}`{chg} `{q.freshness.value}`")
+        rows.append([
+            InlineKeyboardButton(f"View {inst.symbol}", callback_data=f"asset:view:{inst.id}"),
+            InlineKeyboardButton("❌ Remove", callback_data=f"watch:remove:{inst.id}"),
+        ])
+    rows.append([InlineKeyboardButton("🏠 Home", callback_data="nav:home")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+async def _alerts_view() -> Tuple[str, Any]:
+    db = get_database()
+    rules = await AlertRepository(db).list_rules()
+    if not rules:
+        return "No alert rules yet. Use /addalert to create one.", home_menu_keyboard()
+    inst_repo = InstrumentRepository(db)
+    lines = ["🔔 *ALERT RULES*\n"]
+    rows = []
+    for r in rules[:10]:
+        inst = await inst_repo.get_by_id(r.instrument_id)
+        sym = inst.symbol if inst else r.instrument_id
+        if r.threshold is not None:
+            val = f" {r.threshold:g}"
+        elif r.threshold_percent is not None:
+            val = f" {r.threshold_percent:g}%"
+        else:
+            val = ""
+        lines.append(
+            f"• *{esc(sym)}* `{r.rule_type.value}`{val}\n"
+            f"  `{r.rule_id}` | {'active' if r.active else 'disabled'} | {r.state.value}"
+        )
+        rows.append([
+            InlineKeyboardButton(f"😴 Snooze {sym}"[:30], callback_data=f"alert:snooze:{r.rule_id}"),
+            InlineKeyboardButton("🔕 Disable" if r.active else "🔔 Enable", callback_data=f"alert:{'disable' if r.active else 'enable'}:{r.rule_id}"),
+            InlineKeyboardButton("🗑", callback_data=f"alert:delete:{r.rule_id}"),
+        ])
+    rows.append([InlineKeyboardButton("🏠 Home", callback_data="nav:home")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+async def _settings_view(chat_id: int) -> Tuple[str, Any]:
+    s = await BotStateRepository(get_database()).get_or_create(chat_id)
+    text = (
+        f"⚙️ *SETTINGS*\n"
+        f"Notifications: `{'ON' if s.notifications_enabled else 'OFF'}`\n"
+        f"Daily summary: `{'ON' if s.daily_summary_enabled else 'OFF'}` at `{s.daily_summary_time} IST`\n"
+        f"Default chart period: `{s.default_chart_period}`"
+    )
+    kb = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton(f"Notifications: {'ON → OFF' if s.notifications_enabled else 'OFF → ON'}", callback_data="settings:toggle_notif")],
+            [InlineKeyboardButton(f"Daily summary: {'ON → OFF' if s.daily_summary_enabled else 'OFF → ON'}", callback_data="settings:toggle_summary")],
+            [InlineKeyboardButton("🏠 Home", callback_data="nav:home")],
+        ]
+    )
+    return text, kb
+
+
+async def _asset_detail_text(inst: Any) -> str:
+    """Quote + position + 52W range + technical indicators for a stock/fund."""
+    db = get_database()
+    svc = MarketDataService(db)
+    quote = await svc.get_latest_quote(inst)
+    is_stock = inst.type == InstrumentType.STOCK
+    lines = [f"*{esc(inst.symbol)}* — {esc(inst.company_name)}"]
+    if inst.type == InstrumentType.MUTUAL_FUND:
+        meta = " | ".join(x for x in (inst.plan, inst.option, inst.category) if x)
+        if meta:
+            lines.append(esc(meta))
+    if quote.price > 0:
+        chg = f" ({quote.change_pct:+.2f}%)" if quote.change_pct is not None else ""
+        label = "Price" if is_stock else "Latest NAV"
+        lines.append(f"{label}: `₹{quote.price:,.2f}`{chg}")
+        if quote.market_timestamp:
+            lines.append(f"As of: `{quote.market_timestamp.strftime('%d %b %Y')}` | Status: `{quote.freshness.value}`")
+        if not is_stock:
+            lines.append("_NAV is published once a day, not intraday._")
+    else:
+        lines.append("Price unavailable right now.")
+
+    end_d = today_ist()
+    start_d = (end_d - timedelta(days=400)).isoformat()
+    try:
+        if is_stock:
+            recs, _, _ = await svc.get_historical_prices(inst, start_d, end_d.isoformat())
+            dates, closes = [r.date for r in recs], [r.close for r in recs]
+        else:
+            recs, _, _ = await svc.get_historical_navs(inst, start_d, end_d.isoformat())
+            dates, closes = [r.date for r in recs], [r.nav for r in recs]
+        snap = compute_indicator_snapshot(inst.id, dates, closes) if closes else None
+    except Exception as exc:  # detail view must still render without history
+        logger.info("Indicator calc failed for %s: %s", inst.id, exc)
+        snap = None
+    if snap:
+        if snap.high_52w and snap.low_52w and quote.price > 0:
+            from_high = (quote.price - snap.high_52w) / snap.high_52w * 100.0
+            lines.append(f"52W range: `₹{snap.low_52w:,.2f}` – `₹{snap.high_52w:,.2f}` ({from_high:+.1f}% from high)")
+        smas = [f"{n}: {v:,.1f}" for n, v in (("20", snap.sma_20), ("50", snap.sma_50), ("200", snap.sma_200)) if v]
+        if smas:
+            lines.append("SMA " + " | ".join(smas))
+        if snap.rsi_14 is not None:
+            lines.append(f"RSI(14): `{snap.rsi_14:.1f}`" + (f" | MACD: `{snap.macd:.2f}`" if snap.macd is not None else ""))
+    holding = await PortfolioService(db).holdings.get_by_instrument(inst.id)
+    if holding and float(holding.total_units) > 0 and quote.price > 0:
+        units = float(holding.total_units)
+        value = units * quote.price
+        pnl = value - float(holding.total_invested)
+        lines.append(
+            f"\n*Your position*: `{units:g}` units @ avg `₹{float(holding.avg_cost):,.2f}`\n"
+            f"Value: `₹{value:,.2f}` | P&L: `₹{pnl:+,.2f}`"
+        )
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Slash commands
+# ---------------------------------------------------------------------------
+
+async def cmd_stocks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update):
+        return
+    text, kb = await _holdings_view("stocks")
+    await update.message.reply_text(text, reply_markup=kb, parse_mode="Markdown")
+
+
+async def cmd_funds(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update):
+        return
+    text, kb = await _holdings_view("funds")
+    await update.message.reply_text(text, reply_markup=kb, parse_mode="Markdown")
+
+
+async def cmd_sips(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update):
+        return
+    text, kb = await _sips_view()
+    await update.message.reply_text(text, reply_markup=kb, parse_mode="Markdown")
+
+
+async def cmd_watchlist(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update):
+        return
+    text, kb = await _watchlist_view()
+    await update.message.reply_text(text, reply_markup=kb, parse_mode="Markdown")
 
 
 async def cmd_markets(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -210,24 +382,33 @@ async def cmd_markets(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     now = now_ist()
     status = "OPEN (Regular Session)" if is_market_open(now) else ("CLOSED (Trading Day)" if is_trading_day(now.date()) else "HOLIDAY / WEEKEND")
-    await update.message.reply_text(
-        f"🏛️ *INDIAN MARKETS (NSE/BSE)*\nIST Time: `{now.strftime('%d %b %Y, %I:%M %p')}`\nSession: `{status}`",
-        parse_mode="Markdown",
-    )
+    lines = [
+        "🏛️ *INDIAN MARKETS (NSE/BSE)*",
+        f"IST Time: `{now.strftime('%d %b %Y, %I:%M %p')}`",
+        f"Session: `{status}`",
+        "",
+    ]
+    from backend.app.data_sources.yahoo_provider import YahooFinanceProvider
+
+    yahoo = YahooFinanceProvider()
+    for label, sym in (("NIFTY 50", "^NSEI"), ("SENSEX", "^BSESN"), ("NIFTY BANK", "^NSEBANK")):
+        try:
+            q = await yahoo.get_quote(
+                Instrument(_id=f"index_{sym}", type=InstrumentType.STOCK, symbol=sym, company_name=label,
+                           provider_symbols={"yahoo": sym})
+            )
+            chg = f" ({q.change_pct:+.2f}%)" if q.change_pct is not None else ""
+            lines.append(f"{label}: `{q.price:,.2f}`{chg}")
+        except Exception:
+            lines.append(f"{label}: unavailable")
+    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
 async def cmd_alerts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_authorized(update):
         return
-    rules = await AlertRepository(get_database()).list_rules()
-    if not rules:
-        await update.message.reply_text("No alert rules yet. Use `/addalert` to create one.", parse_mode="Markdown")
-        return
-    lines = ["🔔 *ALERT RULES*\n"]
-    for r in rules[:15]:
-        val = r.threshold if r.threshold is not None else (f"{r.threshold_percent}%" if r.threshold_percent is not None else "")
-        lines.append(f"• `{r.rule_id}` | {r.instrument_id} | `{r.rule_type.value}` {val} | Active: `{r.active}` | State: `{r.state.value}`")
-    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+    text, kb = await _alerts_view()
+    await update.message.reply_text(text, reply_markup=kb, parse_mode="Markdown")
 
 
 async def cmd_reports(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -239,14 +420,8 @@ async def cmd_reports(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 async def cmd_settings(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_authorized(update):
         return
-    s = await BotStateRepository(get_database()).get_or_create(update.effective_chat.id)
-    await update.message.reply_text(
-        f"⚙️ *SETTINGS*\n"
-        f"Notifications: `{'ON' if s.notifications_enabled else 'OFF'}`\n"
-        f"Daily summary: `{'ON' if s.daily_summary_enabled else 'OFF'}` at `{s.daily_summary_time} IST`\n"
-        f"Default chart period: `{s.default_chart_period}`",
-        parse_mode="Markdown",
-    )
+    text, kb = await _settings_view(update.effective_chat.id)
+    await update.message.reply_text(text, reply_markup=kb, parse_mode="Markdown")
 
 
 async def cmd_price(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -256,20 +431,13 @@ async def cmd_price(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("Usage: `/price RELIANCE` or `/price 119551`", parse_mode="Markdown")
         return
     q_txt = " ".join(context.args).strip()
-    db = get_database()
-    matches = await InstrumentRepository(db).find_by_symbol_or_code(q_txt)
-    if not matches:
-        await update.message.reply_text(f"No registered instrument found for `{q_txt}`.", parse_mode="Markdown")
+    inst = await InstrumentResolver(get_database()).resolve_any(q_txt)
+    if not inst:
+        await update.message.reply_text(f"Couldn't find a stock or fund matching `{q_txt}`.", parse_mode="Markdown")
         return
-    inst = matches[0]
-    quote = await MarketDataService(db).get_latest_quote(inst)
-    is_stock = inst.type == InstrumentType.STOCK
-    chg = f"{quote.change_pct:+.2f}%" if quote.change_pct is not None else "N/A"
     await update.message.reply_text(
-        f"*{inst.symbol}* — {inst.company_name}\n"
-        f"Price/NAV: `₹{quote.price:,.2f}` ({chg})\n"
-        f"Status: `{quote.freshness.value}` | Source: `{quote.source}`",
-        reply_markup=asset_detail_keyboard(inst.id, is_stock),
+        await _asset_detail_text(inst),
+        reply_markup=asset_detail_keyboard(inst.id, inst.type == InstrumentType.STOCK),
         parse_mode="Markdown",
     )
 
@@ -281,27 +449,60 @@ async def cmd_compare(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await update.message.reply_text("Usage: `/compare RELIANCE TCS`", parse_mode="Markdown")
         return
     db = get_database()
-    inst_repo = InstrumentRepository(db)
+    resolver = InstrumentResolver(db)
     data_svc = MarketDataService(db)
     end_d = today_ist().isoformat()
     start_d = (today_ist() - timedelta(days=180)).isoformat()
     series_map: Dict[str, Tuple[list[str], list[float]]] = {}
+    missing = []
     for sym in context.args[:4]:
-        matches = await inst_repo.find_by_symbol_or_code(sym)
-        if not matches:
+        inst = await resolver.resolve_any(sym)
+        if not inst:
+            missing.append(sym)
             continue
-        inst = matches[0]
         if inst.type == InstrumentType.STOCK:
             recs, _, _ = await data_svc.get_historical_prices(inst, start_d, end_d)
             series_map[inst.symbol] = ([r.date for r in recs], [r.close for r in recs])
         else:
             recs, _, _ = await data_svc.get_historical_navs(inst, start_d, end_d)
             series_map[inst.symbol] = ([r.date for r in recs], [r.nav for r in recs])
+    series_map = {k: v for k, v in series_map.items() if len(v[0]) >= 2}
     if len(series_map) < 2:
-        await update.message.reply_text("Need at least 2 instruments with historical data to compare.")
+        extra = f" (not found: {', '.join(missing)})" if missing else ""
+        await update.message.reply_text(f"Need at least 2 instruments with historical data to compare.{extra}")
         return
     img = render_comparison_chart(series_map, "6M")
     await update.message.reply_photo(photo=img, caption="Normalized Growth of ₹100 (6M)")
+
+
+async def _sip_action(query: Any, action: str, sip_id: str) -> None:
+    db = get_database()
+    svc = PortfolioService(db)
+    if action in ("pause", "resume", "cancel"):
+        status = {"pause": SipStatus.PAUSED, "resume": SipStatus.ACTIVE, "cancel": SipStatus.CANCELLED}[action]
+        await svc.set_sip_status(sip_id, status)
+    elif action == "inst":
+        sip = await svc.sips.get_by_id(sip_id)
+        if not sip:
+            await query.message.reply_text("SIP not found.")
+            return
+        if sip.status != SipStatus.ACTIVE:
+            await query.message.reply_text(f"SIP is {sip.status.value}; resume it before recording an instalment.")
+            return
+        inst = await svc.instruments.get_by_id(sip.instrument_id)
+        quote = await MarketDataService(db).get_latest_quote(inst)
+        if quote.price <= 0:
+            await query.message.reply_text("NAV unavailable right now; try again later.")
+            return
+        today = today_ist().isoformat()
+        await svc.record_sip_instalment(
+            sip_id, scheduled_date=today, debit_date=today, allotment_date=today, nav=Decimal(str(quote.price))
+        )
+        await query.message.reply_text(
+            f"✅ Recorded ₹{Decimal(sip.amount):,.0f} instalment at NAV ₹{quote.price:,.4f}.", parse_mode="Markdown"
+        )
+    text, kb = await _sips_view()
+    await _edit(query, text, reply_markup=kb, parse_mode="Markdown")
 
 
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -309,45 +510,78 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
     query = update.callback_query
     await query.answer()
-    data = query.data
+    data = query.data or ""
     db = get_database()
 
     if data == "nav:home":
-        await query.edit_message_text("🏠 *Main Menu*", reply_markup=home_menu_keyboard(), parse_mode="Markdown")
+        await _edit(query, "🏠 *Main Menu*", reply_markup=home_menu_keyboard(), parse_mode="Markdown")
         return
 
     if data == "nav:portfolio":
-        text = await _format_portfolio_text()
-        await query.edit_message_text(text, reply_markup=portfolio_keyboard(), parse_mode="Markdown")
+        await _edit(query, await _format_portfolio_text(), reply_markup=portfolio_keyboard(), parse_mode="Markdown")
         return
 
     if data.startswith("nav:stocks:") or data.startswith("nav:funds:"):
         _, kind, page_str = data.split(":")
-        inst_type = InstrumentType.STOCK if kind == "stocks" else InstrumentType.MUTUAL_FUND
-        items = await InstrumentRepository(db).list_all(inst_type)
-        await query.edit_message_text(
-            f"{'📈 STOCKS' if kind == 'stocks' else '🏦 MUTUAL FUNDS'}",
-            reply_markup=paginated_instruments_keyboard(items, kind, int(page_str)),
-        )
+        text, kb = await _holdings_view(kind, int(page_str))
+        await _edit(query, text, reply_markup=kb, parse_mode="Markdown")
+        return
+
+    if data == "nav:sips":
+        text, kb = await _sips_view()
+        await _edit(query, text, reply_markup=kb, parse_mode="Markdown")
+        return
+
+    if data == "nav:watchlist":
+        text, kb = await _watchlist_view()
+        await _edit(query, text, reply_markup=kb, parse_mode="Markdown")
+        return
+
+    if data == "nav:alerts":
+        text, kb = await _alerts_view()
+        await _edit(query, text, reply_markup=kb, parse_mode="Markdown")
+        return
+
+    if data == "nav:settings":
+        text, kb = await _settings_view(update.effective_chat.id)
+        await _edit(query, text, reply_markup=kb, parse_mode="Markdown")
         return
 
     if data == "nav:reports":
-        await query.edit_message_text("📄 *REPORTS & EXPORTS*", reply_markup=reports_keyboard(), parse_mode="Markdown")
+        await _edit(query, "📄 *REPORTS & EXPORTS*", reply_markup=reports_keyboard(), parse_mode="Markdown")
+        return
+
+    if data.startswith("settings:toggle_"):
+        repo = BotStateRepository(db)
+        s = await repo.get_or_create(update.effective_chat.id)
+        if data == "settings:toggle_notif":
+            s.notifications_enabled = not s.notifications_enabled
+        else:
+            s.daily_summary_enabled = not s.daily_summary_enabled
+        await repo.upsert(s)
+        text, kb = await _settings_view(update.effective_chat.id)
+        await _edit(query, text, reply_markup=kb, parse_mode="Markdown")
         return
 
     if data.startswith("asset:view:"):
-        inst_id = data.split(":", 2)[2]
-        inst = await InstrumentRepository(db).get_by_id(inst_id)
+        inst = await InstrumentRepository(db).get_by_id(data.split(":", 2)[2])
         if not inst:
-            await query.edit_message_text("Instrument not found.")
+            await _edit(query, "Instrument not found.")
             return
-        quote = await MarketDataService(db).get_latest_quote(inst)
-        is_stock = inst.type == InstrumentType.STOCK
-        await query.edit_message_text(
-            f"*{inst.symbol}* — {inst.company_name}\nLatest: `₹{quote.price:,.2f}` (`{quote.freshness.value}`)",
-            reply_markup=asset_detail_keyboard(inst.id, is_stock),
+        await _edit(
+            query,
+            await _asset_detail_text(inst),
+            reply_markup=asset_detail_keyboard(inst.id, inst.type == InstrumentType.STOCK),
             parse_mode="Markdown",
         )
+        return
+
+    if data.startswith("asset:alert:"):
+        await query.message.reply_text("Use /addalert to create an alert for this asset.")
+        return
+
+    if data.startswith("asset:tx:"):
+        await query.message.reply_text("Use /add to record a transaction.")
         return
 
     if data.startswith("watch:add:"):
@@ -356,20 +590,46 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.message.reply_text(f"👀 Added `{inst_id}` to watchlist.", parse_mode="Markdown")
         return
 
-    if data.startswith("alert:snooze:"):
-        rule_id = data.split(":", 2)[2]
-        await AlertEngine(db).snooze_rule(rule_id, hours=24)
-        await query.message.reply_text(f"😴 Rule `{rule_id}` snoozed for 24h.", parse_mode="Markdown")
+    if data.startswith("watch:remove:"):
+        await WatchlistRepository(db).remove(data.split(":", 2)[2])
+        text, kb = await _watchlist_view()
+        await _edit(query, text, reply_markup=kb, parse_mode="Markdown")
         return
 
-    if data.startswith("alert:disable:"):
-        rule_id = data.split(":", 2)[2]
-        await AlertEngine(db).disable_rule(rule_id)
-        await query.message.reply_text(f"🔕 Rule `{rule_id}` disabled.", parse_mode="Markdown")
+    if data.startswith("sip:"):
+        _, action, sip_id = data.split(":", 2)
+        await _sip_action(query, action, sip_id)
+        return
+
+    if data.startswith("alert:"):
+        _, action, rule_id = data.split(":", 2)
+        engine = AlertEngine(db)
+        if action == "snooze":
+            await engine.snooze_rule(rule_id, hours=24)
+            await query.message.reply_text(f"😴 Rule `{rule_id}` snoozed for 24h.", parse_mode="Markdown")
+        elif action == "disable":
+            await engine.disable_rule(rule_id)
+            await query.message.reply_text(f"🔕 Rule `{rule_id}` disabled.", parse_mode="Markdown")
+        elif action == "enable":
+            repo = AlertRepository(db)
+            rule = await repo.get_rule(rule_id)
+            if rule:
+                rule.active = True
+                rule.state = AlertState.ARMED
+                await repo.upsert_rule(rule)
+        elif action == "delete":
+            await AlertRepository(db).delete_rule(rule_id)
+        # refresh list if the button came from the alerts list
+        if query.message and query.message.text and query.message.text.startswith("🔔 ALERT RULES"):
+            text, kb = await _alerts_view()
+            await _edit(query, text, reply_markup=kb, parse_mode="Markdown")
         return
 
     if data == "chart:allocation":
         summ = await PortfolioService(db).get_portfolio_summary()
+        if summ["current_value"] <= 0:
+            await query.message.reply_text("No holdings yet — add a transaction with /add first.")
+            return
         img = render_allocation_chart(summ["stocks_value"], summ["funds_value"])
         await query.message.reply_photo(photo=img, caption="Portfolio Asset Allocation")
         return
@@ -377,7 +637,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if data == "chart:portfolio_history":
         snaps = await SnapshotRepository(db).list_all()
         if not snaps:
-            await query.message.reply_text("No portfolio snapshots saved yet.")
+            await PortfolioService(db).save_daily_snapshot()
+            snaps = await SnapshotRepository(db).list_all()
+        if len(snaps) < 2:
+            await query.message.reply_text("Only one daily snapshot exists so far; history builds up day by day.")
             return
         img = render_portfolio_history_chart(snaps)
         await query.message.reply_photo(photo=img, caption="Portfolio Valuation History")
@@ -388,6 +651,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         chart_kind, inst_id, period = parts[1], parts[2], parts[3]
         inst = await InstrumentRepository(db).get_by_id(inst_id)
         if not inst:
+            await query.message.reply_text("Instrument not found.")
             return
         days = PERIOD_DAYS.get(period, 180)
         end_d = today_ist().isoformat()
@@ -404,7 +668,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             dates = [r.date for r in recs]
             closes = [r.nav for r in recs]
             highs, lows = None, None
-        if not dates:
+        if len(dates) < 2:
             await query.message.reply_text(f"No historical data available for {inst.symbol} ({freshness.value}).")
             return
         if chart_kind == "tech":
@@ -422,21 +686,17 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         rep_type = data.split(":")[1]
         if rep_type == "pdf":
             summ = await PortfolioService(db).get_portfolio_summary()
-            pdf = export_portfolio_pdf(summ)
-            await query.message.reply_document(document=pdf, filename="portfolio_report.pdf")
+            await query.message.reply_document(document=export_portfolio_pdf(summ), filename="portfolio_report.pdf")
         elif rep_type == "holdings_csv":
             summ = await PortfolioService(db).get_portfolio_summary()
-            csv_buf = export_holdings_csv(summ)
-            await query.message.reply_document(document=csv_buf, filename="holdings.csv")
+            await query.message.reply_document(document=export_holdings_csv(summ), filename="holdings.csv")
         elif rep_type == "tx_csv":
             txs = await TransactionRepository(db).list_all()
-            csv_buf = export_transactions_csv(txs)
-            await query.message.reply_document(document=csv_buf, filename="transactions.csv")
+            await query.message.reply_document(document=export_transactions_csv(txs), filename="transactions.csv")
         elif rep_type == "alerts_csv":
             evts = await AlertRepository(db).list_events()
-            csv_buf = export_alerts_csv(evts)
-            await query.message.reply_document(document=csv_buf, filename="alerts.csv")
+            await query.message.reply_document(document=export_alerts_csv(evts), filename="alerts.csv")
         elif rep_type == "sips_csv":
             sips = await PortfolioService(db).sips.list_all()
-            csv_buf = export_sips_csv(sips)
-            await query.message.reply_document(document=csv_buf, filename="sips.csv")
+            await query.message.reply_document(document=export_sips_csv(sips), filename="sips.csv")
+        return

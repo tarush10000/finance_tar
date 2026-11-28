@@ -1,5 +1,6 @@
 """Repository layer abstracting MongoDB operations."""
 
+import re
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -39,7 +40,7 @@ class InstrumentRepository:
         return Instrument(**doc) if doc else None
 
     async def find_by_symbol_or_code(self, query: str) -> List[Instrument]:
-        regex = {"$regex": query, "$options": "i"}
+        regex = {"$regex": re.escape(query), "$options": "i"}
         docs = await self.col.find(
             {
                 "$or": [

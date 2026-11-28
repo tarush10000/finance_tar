@@ -1,8 +1,9 @@
-"""Guided ConversationHandler wizards for transactions, SIPs, and alerts."""
+"""Guided ConversationHandler wizards for transactions (/add), SIPs (/addsip) and alerts (/addalert)."""
 
 import uuid
+from datetime import date
 from decimal import Decimal, InvalidOperation
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
@@ -14,9 +15,9 @@ from telegram.ext import (
     filters,
 )
 
-from backend.app.data_sources.mfapi_provider import MfapiProvider
+from backend.app.config import get_settings
 from backend.app.database.connection import get_database
-from backend.app.database.repositories import AlertRepository, InstrumentRepository
+from backend.app.database.repositories import AlertRepository
 from backend.app.models.schemas import (
     AlertFrequency,
     AlertRepeatMode,
@@ -27,32 +28,139 @@ from backend.app.models.schemas import (
     SipFrequency,
     TransactionType,
 )
+from backend.app.services.instrument_resolver import InstrumentResolver
 from backend.app.services.portfolio_service import PortfolioService
 from backend.app.utils.market_calendar import today_ist
+from telegram_bot.utils import backfill_history, esc
 
 # Transaction wizard states
 TX_ASSET_TYPE, TX_INSTRUMENT, TX_TYPE, TX_UNITS, TX_PRICE, TX_DATE, TX_CHARGES, TX_CONFIRM = range(8)
 
 # Alert wizard states
-AL_INSTRUMENT, AL_CONDITION, AL_THRESHOLD, AL_FREQ, AL_REPEAT, AL_CONFIRM = range(10, 16)
+AL_INSTRUMENT, AL_CONDITION, AL_THRESHOLD, AL_FREQ, AL_REPEAT = range(10, 15)
 
 # SIP wizard states
-SIP_INSTRUMENT, SIP_AMOUNT, SIP_FREQ, SIP_DAY, SIP_START, SIP_CONFIRM = range(20, 26)
+SIP_INSTRUMENT, SIP_AMOUNT, SIP_FREQ, SIP_DAY, SIP_CONFIRM = range(20, 25)
+
+CANCEL_ROW = [InlineKeyboardButton("❌ Cancel", callback_data="wiz_cancel")]
+
+# rule_type -> (button label, needs threshold?, threshold is a percentage?, prompt)
+ALERT_CONDITIONS = {
+    "price_above": ("Price Above", True, False, "Enter the price (₹) to alert above:"),
+    "price_below": ("Price Below", True, False, "Enter the price (₹) to alert below:"),
+    "daily_rise": ("Daily Rise %", True, True, "Enter the daily rise % (e.g. `3`):"),
+    "daily_fall": ("Daily Fall %", True, True, "Enter the daily fall % (e.g. `3`):"),
+    "drawdown_from_peak": ("Drawdown %", True, True, "Enter drawdown % from 52-week peak (e.g. `10`):"),
+    "rsi_below": ("RSI Below", True, False, "Enter the RSI(14) level (e.g. `30`):"),
+    "rsi_above": ("RSI Above", True, False, "Enter the RSI(14) level (e.g. `70`):"),
+    "new_52w_high": ("New 52W High", False, False, ""),
+    "new_52w_low": ("New 52W Low", False, False, ""),
+    "ma_crossover": ("SMA20 > SMA50", False, False, ""),
+    "nav_movement": ("NAV Move %", True, True, "Enter NAV movement % (e.g. `1.5`):"),
+}
+FUND_CONDITIONS = ["nav_movement", "drawdown_from_peak", "rsi_below", "rsi_above", "new_52w_high"]
+STOCK_CONDITIONS = [k for k in ALERT_CONDITIONS if k != "nav_movement"]
+
+
+async def _reply(update: Update, text: str, **kwargs: Any) -> None:
+    """Edit the originating message for button presses, otherwise send a new message."""
+    if update.callback_query:
+        await update.callback_query.edit_message_text(text, **kwargs)
+    else:
+        await update.effective_message.reply_text(text, **kwargs)
+
+
+def _wiz(context: ContextTypes.DEFAULT_TYPE) -> Dict[str, Any]:
+    return context.user_data.setdefault("wizard", {})
+
+
+async def _authorized(update: Update) -> bool:
+    allowed = get_settings().allowed_chat_id_list
+    chat = update.effective_chat
+    if allowed and not (chat and chat.id in allowed):
+        await _reply(update, "⛔ Unauthorized chat ID.")
+        return False
+    return True
 
 
 async def cancel_wizard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     context.user_data.pop("wizard", None)
     if update.callback_query:
         await update.callback_query.answer()
-        await update.callback_query.edit_message_text("❌ Cancelled.")
-    elif update.message:
-        await update.message.reply_text("❌ Cancelled.")
+    await _reply(update, "❌ Cancelled.")
     return ConversationHandler.END
 
 
-# ---------------- /add TRANSACTION WIZARD ----------------
+async def _stale_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """A button from an old/expired wizard message was pressed."""
+    await update.callback_query.answer("This step has expired. Please start again.", show_alert=True)
+    return ConversationHandler.END
+
+
+# ---------------------------------------------------------------------------
+# Shared instrument picker (stock ticker/name search or mutual fund code/name search)
+# ---------------------------------------------------------------------------
+
+async def _find_instrument(update: Update, kind: str, text: str) -> Optional[Instrument]:
+    """Resolve text to an instrument, or show a pick-list of search results and return None."""
+    resolver = InstrumentResolver(get_database())
+    text = text.strip()
+    if kind == "stock":
+        if " " not in text:
+            inst = await resolver.ensure_stock(text)
+            if inst:
+                return inst
+        results = await resolver.search_stocks(text)
+        if not results:
+            await _reply(
+                update,
+                f"No NSE/BSE stock found for `{esc(text)}`. Try the ticker (e.g. `RELIANCE`) or another name:",
+                parse_mode="Markdown",
+            )
+            return None
+        rows = [
+            [InlineKeyboardButton(f"{r['symbol']} — {r['name'][:30]}", callback_data=f"wiz_pick:stock:{r['symbol']}")]
+            for r in results[:6]
+        ]
+    else:
+        if text.isdigit():
+            inst = await resolver.ensure_fund(text)
+            if inst:
+                return inst
+            await _reply(update, f"Scheme code `{text}` not found. Enter a valid code or a fund name:", parse_mode="Markdown")
+            return None
+        results = await resolver.search_funds(text)
+        if not results:
+            await _reply(update, "No matching mutual fund found. Try another name or a numeric scheme code:")
+            return None
+        rows = [
+            [InlineKeyboardButton(r["scheme_name"][:55], callback_data=f"wiz_pick:mf:{r['scheme_code']}")]
+            for r in results[:8]
+        ]
+    rows.append(CANCEL_ROW)
+    await _reply(update, "Select the instrument (or type another search):", reply_markup=InlineKeyboardMarkup(rows))
+    return None
+
+
+async def _pick_instrument(update: Update) -> Optional[Instrument]:
+    """Resolve a `wiz_pick:<kind>:<id>` button press."""
+    query = update.callback_query
+    await query.answer()
+    _, kind, ident = query.data.split(":", 2)
+    resolver = InstrumentResolver(get_database())
+    inst = await (resolver.ensure_stock(ident) if kind == "stock" else resolver.ensure_fund(ident))
+    if not inst:
+        await _reply(update, "Could not load that instrument. Please search again:")
+    return inst
+
+
+# ---------------------------------------------------------------------------
+# /add  — transaction wizard
+# ---------------------------------------------------------------------------
 
 async def add_tx_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not await _authorized(update):
+        return ConversationHandler.END
     context.user_data["wizard"] = {}
     kb = InlineKeyboardMarkup(
         [
@@ -60,7 +168,7 @@ async def add_tx_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
                 InlineKeyboardButton("📈 Stock", callback_data="wiz_tx_asset:stock"),
                 InlineKeyboardButton("🏦 Mutual Fund", callback_data="wiz_tx_asset:mutual_fund"),
             ],
-            [InlineKeyboardButton("❌ Cancel", callback_data="wiz_cancel")],
+            CANCEL_ROW,
         ]
     )
     await update.message.reply_text("What do you want to add?", reply_markup=kb)
@@ -71,90 +179,22 @@ async def add_tx_asset_type(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     query = update.callback_query
     await query.answer()
     asset_type = query.data.split(":")[1]
-    context.user_data["wizard"]["asset_type"] = asset_type
+    _wiz(context)["asset_type"] = "stock" if asset_type == "stock" else "mf"
     prompt = (
-        "Enter stock symbol (e.g. `RELIANCE` or `TCS`):"
+        "Enter the stock ticker or company name (e.g. `RELIANCE`, `TCS`, `tata motors`):"
         if asset_type == "stock"
-        else "Enter mutual fund scheme code or name (e.g. `119551` or `Parag Parikh`):"
+        else "Enter the mutual fund scheme code or name (e.g. `119551` or `parag parikh flexi`):"
     )
     await query.edit_message_text(prompt, parse_mode="Markdown")
     return TX_INSTRUMENT
 
 
-async def add_tx_instrument(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    text = update.message.text.strip()
-    wiz: Dict[str, Any] = context.user_data["wizard"]
-    db = get_database()
-    inst_repo = InstrumentRepository(db)
-
-    if wiz["asset_type"] == "stock":
-        sym = text.upper().replace(".NS", "")
-        inst_id = f"stock_nse_{sym.lower()}"
-        inst = await inst_repo.get_by_id(inst_id)
-        if not inst:
-            inst = Instrument(
-                _id=inst_id,
-                type=InstrumentType.STOCK,
-                symbol=sym,
-                exchange="NSE",
-                company_name=sym,
-                provider_symbols={"fyers": f"NSE:{sym}-EQ"},
-            )
-            await inst_repo.upsert(inst)
-        wiz["instrument_id"] = inst.id
-        wiz["instrument_label"] = f"{inst.symbol} (NSE)"
-    else:
-        if text.isdigit():
-            inst_id = f"mf_{text}"
-            inst = await inst_repo.get_by_id(inst_id)
-            if not inst:
-                name = f"Scheme {text}"
-                try:
-                    meta = await MfapiProvider().get_scheme_meta(text)
-                    name = meta.get("scheme_name") or name
-                except Exception:
-                    pass
-                inst = Instrument(
-                    _id=inst_id,
-                    type=InstrumentType.MUTUAL_FUND,
-                    symbol=text,
-                    scheme_code=text,
-                    company_name=name,
-                    provider_symbols={"mfapi": text},
-                )
-                await inst_repo.upsert(inst)
-            wiz["instrument_id"] = inst.id
-            wiz["instrument_label"] = f"{inst.company_name} ({text})"
-        else:
-            matches = await inst_repo.find_by_symbol_or_code(text)
-            if matches:
-                inst = matches[0]
-                wiz["instrument_id"] = inst.id
-                wiz["instrument_label"] = f"{inst.company_name} ({inst.symbol})"
-            else:
-                try:
-                    mf_matches = await MfapiProvider().get_instruments(text)
-                except Exception:
-                    mf_matches = []
-                if not mf_matches:
-                    await update.message.reply_text("No matching mutual fund found. Enter a numeric scheme code:")
-                    return TX_INSTRUMENT
-                top = mf_matches[0]
-                code = top["scheme_code"]
-                inst = Instrument(
-                    _id=f"mf_{code}",
-                    type=InstrumentType.MUTUAL_FUND,
-                    symbol=code,
-                    scheme_code=code,
-                    company_name=top["scheme_name"],
-                    plan=top.get("plan"),
-                    option=top.get("option"),
-                    provider_symbols={"mfapi": code},
-                )
-                await inst_repo.upsert(inst)
-                wiz["instrument_id"] = inst.id
-                wiz["instrument_label"] = f"{inst.company_name} ({code})"
-
+async def _tx_instrument_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE, inst: Instrument) -> int:
+    wiz = _wiz(context)
+    wiz["instrument_id"] = inst.id
+    wiz["instrument_label"] = (
+        f"{inst.symbol} ({inst.exchange})" if inst.type == InstrumentType.STOCK else f"{inst.company_name} ({inst.symbol})"
+    )
     kb = InlineKeyboardMarkup(
         [
             [
@@ -162,75 +202,103 @@ async def add_tx_instrument(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 InlineKeyboardButton("Sell", callback_data="wiz_tx_type:SELL"),
                 InlineKeyboardButton("Dividend", callback_data="wiz_tx_type:DIVIDEND"),
             ],
-            [InlineKeyboardButton("❌ Cancel", callback_data="wiz_cancel")],
+            CANCEL_ROW,
         ]
     )
-    await update.message.reply_text(
-        f"Instrument: *{wiz['instrument_label']}*\nSelect transaction type:",
+    await _reply(
+        update,
+        f"Instrument: *{esc(wiz['instrument_label'])}*\nSelect transaction type:",
         reply_markup=kb,
         parse_mode="Markdown",
     )
     return TX_TYPE
 
 
+async def add_tx_instrument(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    inst = await _find_instrument(update, _wiz(context).get("asset_type", "stock"), update.message.text)
+    if inst is None:
+        return TX_INSTRUMENT
+    return await _tx_instrument_chosen(update, context, inst)
+
+
+async def add_tx_pick(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    inst = await _pick_instrument(update)
+    if inst is None:
+        return TX_INSTRUMENT
+    return await _tx_instrument_chosen(update, context, inst)
+
+
 async def add_tx_type(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
     await query.answer()
     tx_type = query.data.split(":")[1]
-    context.user_data["wizard"]["tx_type"] = tx_type
-    await query.edit_message_text("Enter quantity / units (e.g. `10` or `42.5`):", parse_mode="Markdown")
+    _wiz(context)["tx_type"] = tx_type
+    if tx_type == "DIVIDEND":
+        text = "Enter the number of units/shares that received the dividend:"
+    else:
+        text = "Enter quantity / units (e.g. `10` or `42.5`):"
+    await query.edit_message_text(text, parse_mode="Markdown")
     return TX_UNITS
 
 
-async def add_tx_units(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+def _positive_decimal(raw: str) -> Optional[Decimal]:
     try:
-        units = Decimal(update.message.text.strip())
-        if units <= 0:
-            raise ValueError()
-    except (InvalidOperation, ValueError):
+        val = Decimal(raw.strip().replace(",", ""))
+    except InvalidOperation:
+        return None
+    return val if val.is_finite() and val > 0 else None
+
+
+async def add_tx_units(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    units = _positive_decimal(update.message.text)
+    if units is None:
         await update.message.reply_text("Please enter a valid positive number for units:")
         return TX_UNITS
-    context.user_data["wizard"]["units"] = str(units)
-    await update.message.reply_text("Enter price / NAV per unit in INR (e.g. `1470.50`):", parse_mode="Markdown")
+    wiz = _wiz(context)
+    wiz["units"] = str(units)
+    what = "dividend per unit/share" if wiz.get("tx_type") == "DIVIDEND" else "price / NAV per unit"
+    await update.message.reply_text(f"Enter {what} in INR (e.g. `1470.50`):", parse_mode="Markdown")
     return TX_PRICE
 
 
 async def add_tx_price(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    try:
-        price = Decimal(update.message.text.strip())
-        if price <= 0:
-            raise ValueError()
-    except (InvalidOperation, ValueError):
+    price = _positive_decimal(update.message.text)
+    if price is None:
         await update.message.reply_text("Please enter a valid positive number for price/NAV:")
         return TX_PRICE
-    context.user_data["wizard"]["price"] = str(price)
-    today_str = today_ist().isoformat()
-    await update.message.reply_text(f"Enter date (`YYYY-MM-DD`) or type `today` ({today_str}):", parse_mode="Markdown")
+    _wiz(context)["price"] = str(price)
+    await update.message.reply_text(
+        f"Enter date (`YYYY-MM-DD`) or type `today` ({today_ist().isoformat()}):", parse_mode="Markdown"
+    )
     return TX_DATE
 
 
+def _parse_date(raw: str) -> Optional[str]:
+    raw = raw.strip().lower()
+    if raw == "today":
+        return today_ist().isoformat()
+    try:
+        d = date.fromisoformat(raw)
+    except ValueError:
+        return None
+    return d.isoformat() if d <= today_ist() else None
+
+
 async def add_tx_date(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    raw = update.message.text.strip().lower()
-    tx_date = today_ist().isoformat() if raw == "today" else raw
-    if len(tx_date) != 10 or tx_date[4] != "-" or tx_date[7] != "-":
-        await update.message.reply_text("Invalid date format. Use `YYYY-MM-DD` or `today`:", parse_mode="Markdown")
+    tx_date = _parse_date(update.message.text)
+    if tx_date is None:
+        await update.message.reply_text(
+            "Invalid date (use `YYYY-MM-DD` or `today`; future dates aren't allowed):", parse_mode="Markdown"
+        )
         return TX_DATE
-    context.user_data["wizard"]["date"] = tx_date
-    await update.message.reply_text("Enter brokerage/charges in INR (or `0` to skip):", parse_mode="Markdown")
+    _wiz(context)["date"] = tx_date
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("Skip (₹0)", callback_data="wiz_tx_charges:skip")]])
+    await update.message.reply_text("Enter brokerage/charges in INR (or tap Skip):", reply_markup=kb)
     return TX_CHARGES
 
 
-async def add_tx_charges(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    raw = update.message.text.strip()
-    try:
-        charges = Decimal(raw) if raw else Decimal("0")
-        if charges < 0:
-            raise ValueError()
-    except (InvalidOperation, ValueError):
-        await update.message.reply_text("Enter a valid non-negative amount for charges (or `0`):", parse_mode="Markdown")
-        return TX_CHARGES
-
-    wiz = context.user_data["wizard"]
+async def _tx_show_review(update: Update, context: ContextTypes.DEFAULT_TYPE, charges: Decimal) -> int:
+    wiz = _wiz(context)
     wiz["charges"] = str(charges)
     total = (Decimal(wiz["units"]) * Decimal(wiz["price"])) + charges
     summary = (
@@ -244,30 +312,52 @@ async def add_tx_charges(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         f"Total: `₹{total:,.2f}`"
     )
     kb = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton("✅ Confirm", callback_data="wiz_tx_confirm:yes"),
-                InlineKeyboardButton("❌ Cancel", callback_data="wiz_cancel"),
-            ]
-        ]
+        [[InlineKeyboardButton("✅ Confirm", callback_data="wiz_tx_confirm:yes"), CANCEL_ROW[0]]]
     )
-    await update.message.reply_text(summary, reply_markup=kb, parse_mode="Markdown")
+    await _reply(update, summary, reply_markup=kb, parse_mode="Markdown")
     return TX_CONFIRM
+
+
+async def add_tx_charges(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    raw = update.message.text.strip().replace(",", "")
+    try:
+        charges = Decimal(raw or "0")
+        if charges < 0 or not charges.is_finite():
+            raise InvalidOperation
+    except InvalidOperation:
+        await update.message.reply_text("Enter a valid non-negative amount for charges (or `0`):", parse_mode="Markdown")
+        return TX_CHARGES
+    return await _tx_show_review(update, context, charges)
+
+
+async def add_tx_charges_skip(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    await update.callback_query.answer()
+    return await _tx_show_review(update, context, Decimal("0"))
 
 
 async def add_tx_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
     await query.answer()
     wiz = context.user_data.pop("wizard", {})
-    svc = PortfolioService(get_database())
-    tx, holding = await svc.record_transaction(
-        instrument_id=wiz["instrument_id"],
-        tx_type=TransactionType(wiz["tx_type"]),
-        tx_date=wiz["date"],
-        units=Decimal(wiz["units"]),
-        price_or_nav=Decimal(wiz["price"]),
-        charges=Decimal(wiz["charges"]),
-    )
+    if not wiz.get("instrument_id"):
+        await query.edit_message_text("Session expired. Please run /add again.")
+        return ConversationHandler.END
+    db = get_database()
+    try:
+        tx, holding = await PortfolioService(db).record_transaction(
+            instrument_id=wiz["instrument_id"],
+            tx_type=TransactionType(wiz["tx_type"]),
+            tx_date=wiz["date"],
+            units=Decimal(wiz["units"]),
+            price_or_nav=Decimal(wiz["price"]),
+            charges=Decimal(wiz["charges"]),
+        )
+    except ValueError as exc:
+        await query.edit_message_text(f"❌ Could not record transaction: {exc}")
+        return ConversationHandler.END
+    inst = await InstrumentResolver(db).repo.get_by_id(wiz["instrument_id"])
+    if inst:
+        await backfill_history(db, inst)
     await query.edit_message_text(
         f"✅ Recorded `{tx.tx_id}`.\nUpdated position: `{holding.total_units}` units @ avg `₹{holding.avg_cost}`.",
         parse_mode="Markdown",
@@ -275,102 +365,103 @@ async def add_tx_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     return ConversationHandler.END
 
 
-# ---------------- /addalert ALERT WIZARD ----------------
+# ---------------------------------------------------------------------------
+# /addalert — alert wizard
+# ---------------------------------------------------------------------------
 
 async def add_alert_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not await _authorized(update):
+        return ConversationHandler.END
     context.user_data["wizard"] = {"chat_id": update.effective_chat.id}
-    await update.message.reply_text("Enter symbol or scheme code for the alert (e.g. `RELIANCE` or `119551`):", parse_mode="Markdown")
+    await update.message.reply_text(
+        "Enter a stock ticker/name or mutual fund scheme code for the alert (e.g. `RELIANCE` or `119551`):",
+        parse_mode="Markdown",
+    )
     return AL_INSTRUMENT
 
 
-async def add_alert_instrument(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    query_txt = update.message.text.strip()
-    matches = await InstrumentRepository(get_database()).find_by_symbol_or_code(query_txt)
-    if not matches:
-        await update.message.reply_text("Instrument not found in registry. Add a transaction or register it first, or try another symbol:")
-        return AL_INSTRUMENT
-    inst = matches[0]
-    context.user_data["wizard"]["instrument_id"] = inst.id
-    context.user_data["wizard"]["symbol"] = inst.symbol
+async def _alert_instrument_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE, inst: Instrument) -> int:
+    wiz = _wiz(context)
+    wiz["instrument_id"] = inst.id
+    wiz["symbol"] = inst.symbol
+    keys = FUND_CONDITIONS if inst.type == InstrumentType.MUTUAL_FUND else STOCK_CONDITIONS
+    buttons = [InlineKeyboardButton(ALERT_CONDITIONS[k][0], callback_data=f"wiz_al_cond:{k}") for k in keys]
+    rows = [buttons[i : i + 2] for i in range(0, len(buttons), 2)] + [CANCEL_ROW]
+    await _reply(
+        update,
+        f"Choose alert condition for *{esc(inst.symbol)}*:",
+        reply_markup=InlineKeyboardMarkup(rows),
+        parse_mode="Markdown",
+    )
+    return AL_CONDITION
 
+
+async def add_alert_instrument(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    text = update.message.text.strip()
+    kind = "mf" if text.isdigit() else "stock"
+    _wiz(context)["asset_type"] = kind
+    inst = await _find_instrument(update, kind, text)
+    if inst is None:
+        return AL_INSTRUMENT
+    return await _alert_instrument_chosen(update, context, inst)
+
+
+async def add_alert_pick(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    inst = await _pick_instrument(update)
+    if inst is None:
+        return AL_INSTRUMENT
+    return await _alert_instrument_chosen(update, context, inst)
+
+
+async def _prompt_alert_freq(update: Update) -> int:
     kb = InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("Price Above", callback_data="wiz_al_cond:price_above"),
-                InlineKeyboardButton("Price Below", callback_data="wiz_al_cond:price_below"),
+                InlineKeyboardButton("Market Session", callback_data="wiz_al_freq:MARKET_SESSION"),
+                InlineKeyboardButton("Daily Close", callback_data="wiz_al_freq:DAILY_CLOSE"),
             ],
-            [
-                InlineKeyboardButton("Daily Rise %", callback_data="wiz_al_cond:daily_rise"),
-                InlineKeyboardButton("Daily Fall %", callback_data="wiz_al_cond:daily_fall"),
-            ],
-            [
-                InlineKeyboardButton("Drawdown %", callback_data="wiz_al_cond:drawdown_from_peak"),
-                InlineKeyboardButton("RSI Below", callback_data="wiz_al_cond:rsi_below"),
-            ],
-            [
-                InlineKeyboardButton("New 52W High", callback_data="wiz_al_cond:new_52w_high"),
-                InlineKeyboardButton("❌ Cancel", callback_data="wiz_cancel"),
-            ],
+            CANCEL_ROW,
         ]
     )
-    await update.message.reply_text(f"Choose alert condition for *{inst.symbol}*:", reply_markup=kb, parse_mode="Markdown")
-    return AL_CONDITION
+    await _reply(update, "Select evaluation frequency:", reply_markup=kb)
+    return AL_FREQ
 
 
 async def add_alert_condition(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
     await query.answer()
     cond = query.data.split(":")[1]
-    context.user_data["wizard"]["rule_type"] = cond
-    if cond == "new_52w_high":
-        context.user_data["wizard"]["threshold"] = None
-        return await _prompt_alert_freq(query)
-    await query.edit_message_text("Enter threshold value (price, RSI, or % number):", parse_mode="Markdown")
+    if cond not in ALERT_CONDITIONS:
+        return AL_CONDITION
+    _wiz(context)["rule_type"] = cond
+    _, needs_threshold, _, prompt = ALERT_CONDITIONS[cond]
+    if not needs_threshold:
+        _wiz(context)["threshold"] = None
+        return await _prompt_alert_freq(update)
+    await query.edit_message_text(prompt, parse_mode="Markdown")
     return AL_THRESHOLD
 
 
 async def add_alert_threshold(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    try:
-        val = float(update.message.text.strip())
-    except ValueError:
-        await update.message.reply_text("Enter a valid numeric threshold:")
+    val = _positive_decimal(update.message.text)
+    if val is None:
+        await update.message.reply_text("Enter a valid positive number:")
         return AL_THRESHOLD
-    context.user_data["wizard"]["threshold"] = val
-    kb = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton("Market Session", callback_data="wiz_al_freq:MARKET_SESSION"),
-                InlineKeyboardButton("Daily Close", callback_data="wiz_al_freq:DAILY_CLOSE"),
-            ]
-        ]
-    )
-    await update.message.reply_text("Select evaluation frequency:", reply_markup=kb)
-    return AL_FREQ
-
-
-async def _prompt_alert_freq(query: Any) -> int:
-    kb = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton("Market Session", callback_data="wiz_al_freq:MARKET_SESSION"),
-                InlineKeyboardButton("Daily Close", callback_data="wiz_al_freq:DAILY_CLOSE"),
-            ]
-        ]
-    )
-    await query.edit_message_text("Select evaluation frequency:", reply_markup=kb)
-    return AL_FREQ
+    _wiz(context)["threshold"] = float(val)
+    return await _prompt_alert_freq(update)
 
 
 async def add_alert_freq(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
     await query.answer()
-    context.user_data["wizard"]["frequency"] = query.data.split(":")[1]
+    _wiz(context)["frequency"] = query.data.split(":")[1]
     kb = InlineKeyboardMarkup(
         [
             [
                 InlineKeyboardButton("Once", callback_data="wiz_al_rep:ONCE"),
                 InlineKeyboardButton("Cooldown (24h)", callback_data="wiz_al_rep:COOLDOWN"),
-            ]
+            ],
+            CANCEL_ROW,
         ]
     )
     await query.edit_message_text("Select repeat mode:", reply_markup=kb)
@@ -382,9 +473,12 @@ async def add_alert_repeat(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     await query.answer()
     rep = query.data.split(":")[1]
     wiz = context.user_data.pop("wizard", {})
+    if not wiz.get("instrument_id"):
+        await query.edit_message_text("Session expired. Please run /addalert again.")
+        return ConversationHandler.END
     rt = AlertRuleType(wiz["rule_type"])
     val = wiz.get("threshold")
-    is_pct = rt in (AlertRuleType.DAILY_RISE, AlertRuleType.DAILY_FALL, AlertRuleType.DRAWDOWN_FROM_PEAK)
+    is_pct = ALERT_CONDITIONS[wiz["rule_type"]][2]
 
     rule = AlertRule(
         rule_id=f"rule_{uuid.uuid4().hex[:10]}",
@@ -396,65 +490,102 @@ async def add_alert_repeat(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         repeat_mode=AlertRepeatMode(rep),
         chat_id=wiz["chat_id"],
     )
-    await AlertRepository(get_database()).upsert_rule(rule)
-    await query.edit_message_text(f"✅ Alert rule `{rule.rule_id}` created for *{wiz['symbol']}*.", parse_mode="Markdown")
+    db = get_database()
+    await AlertRepository(db).upsert_rule(rule)
+    inst = await InstrumentResolver(db).repo.get_by_id(wiz["instrument_id"])
+    if inst:
+        await backfill_history(db, inst)  # indicator-based rules need price history
+    await query.edit_message_text(
+        f"✅ Alert rule `{rule.rule_id}` created for *{esc(wiz['symbol'])}* "
+        f"(`{rt.value}`{f' {val}' if val is not None else ''}).",
+        parse_mode="Markdown",
+    )
     return ConversationHandler.END
 
 
-# ---------------- /addsip SIP WIZARD ----------------
+# ---------------------------------------------------------------------------
+# /addsip — SIP wizard
+# ---------------------------------------------------------------------------
 
 async def add_sip_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    context.user_data["wizard"] = {}
-    await update.message.reply_text("Enter mutual fund scheme code (e.g. `119551`):", parse_mode="Markdown")
+    if not await _authorized(update):
+        return ConversationHandler.END
+    context.user_data["wizard"] = {"asset_type": "mf"}
+    await update.message.reply_text(
+        "Enter the mutual fund scheme code or name (e.g. `119551` or `parag parikh flexi`):", parse_mode="Markdown"
+    )
     return SIP_INSTRUMENT
 
 
-async def add_sip_instrument(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    code = update.message.text.strip()
-    inst_repo = InstrumentRepository(get_database())
-    inst_id = f"mf_{code}"
-    inst = await inst_repo.get_by_id(inst_id)
-    if not inst:
-        inst = Instrument(
-            _id=inst_id,
-            type=InstrumentType.MUTUAL_FUND,
-            symbol=code,
-            scheme_code=code,
-            company_name=f"Scheme {code}",
-            provider_symbols={"mfapi": code},
-        )
-        await inst_repo.upsert(inst)
-    context.user_data["wizard"]["instrument_id"] = inst.id
-    await update.message.reply_text("Enter SIP instalment amount in INR (e.g. `5000`):", parse_mode="Markdown")
+async def _sip_instrument_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE, inst: Instrument) -> int:
+    _wiz(context)["instrument_id"] = inst.id
+    _wiz(context)["instrument_label"] = inst.company_name
+    await _reply(
+        update,
+        f"Fund: *{esc(inst.company_name)}*\nEnter SIP instalment amount in INR (e.g. `5000`):",
+        parse_mode="Markdown",
+    )
     return SIP_AMOUNT
 
 
+async def add_sip_instrument(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    inst = await _find_instrument(update, "mf", update.message.text)
+    if inst is None:
+        return SIP_INSTRUMENT
+    return await _sip_instrument_chosen(update, context, inst)
+
+
+async def add_sip_pick(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    inst = await _pick_instrument(update)
+    if inst is None:
+        return SIP_INSTRUMENT
+    return await _sip_instrument_chosen(update, context, inst)
+
+
 async def add_sip_amount(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    try:
-        amt = Decimal(update.message.text.strip())
-        if amt <= 0:
-            raise ValueError()
-    except (InvalidOperation, ValueError):
+    amt = _positive_decimal(update.message.text)
+    if amt is None:
         await update.message.reply_text("Enter a valid positive amount:")
         return SIP_AMOUNT
-    context.user_data["wizard"]["amount"] = str(amt)
+    _wiz(context)["amount"] = str(amt)
     kb = InlineKeyboardMarkup(
         [
             [
                 InlineKeyboardButton("Monthly", callback_data="wiz_sip_freq:MONTHLY"),
                 InlineKeyboardButton("Weekly", callback_data="wiz_sip_freq:WEEKLY"),
                 InlineKeyboardButton("Quarterly", callback_data="wiz_sip_freq:QUARTERLY"),
-            ]
+            ],
+            CANCEL_ROW,
         ]
     )
     await update.message.reply_text("Select SIP frequency:", reply_markup=kb)
     return SIP_FREQ
 
 
+async def _sip_show_review(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    wiz = _wiz(context)
+    day_line = "" if wiz["frequency"] == "WEEKLY" else f"Day of month: `{wiz['day']}`\n"
+    text = (
+        f"🧾 *Review SIP*\n"
+        f"Fund: `{wiz['instrument_label'][:60]}`\n"
+        f"Amount: `₹{Decimal(wiz['amount']):,.2f}`\n"
+        f"Frequency: `{wiz['frequency']}`\n"
+        f"{day_line}"
+        f"Start: `{today_ist().isoformat()}`"
+    )
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Confirm", callback_data="wiz_sip_confirm:yes"), CANCEL_ROW[0]]])
+    await _reply(update, text, reply_markup=kb, parse_mode="Markdown")
+    return SIP_CONFIRM
+
+
 async def add_sip_freq(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
     await query.answer()
-    context.user_data["wizard"]["frequency"] = query.data.split(":")[1]
+    freq = query.data.split(":")[1]
+    _wiz(context)["frequency"] = freq
+    if freq == "WEEKLY":
+        _wiz(context)["day"] = today_ist().weekday() + 1
+        return await _sip_show_review(update, context)
     await query.edit_message_text("Enter scheduled day of month (1-28, e.g. `5`):", parse_mode="Markdown")
     return SIP_DAY
 
@@ -463,65 +594,106 @@ async def add_sip_day(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
     try:
         day = int(update.message.text.strip())
         if not (1 <= day <= 28):
-            raise ValueError()
+            raise ValueError
     except ValueError:
         await update.message.reply_text("Enter a day between 1 and 28:")
         return SIP_DAY
+    _wiz(context)["day"] = day
+    return await _sip_show_review(update, context)
+
+
+async def add_sip_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
     wiz = context.user_data.pop("wizard", {})
-    sip = await PortfolioService(get_database()).create_sip(
+    if not wiz.get("instrument_id"):
+        await query.edit_message_text("Session expired. Please run /addsip again.")
+        return ConversationHandler.END
+    db = get_database()
+    sip = await PortfolioService(db).create_sip(
         instrument_id=wiz["instrument_id"],
         amount=Decimal(wiz["amount"]),
         frequency=SipFrequency(wiz["frequency"]),
-        day_of_month=day,
+        day_of_month=int(wiz["day"]),
         start_date=today_ist().isoformat(),
     )
-    await update.message.reply_text(f"✅ SIP `{sip.sip_id}` created (₹{sip.amount} {sip.frequency.value}).", parse_mode="Markdown")
+    inst = await InstrumentResolver(db).repo.get_by_id(wiz["instrument_id"])
+    if inst:
+        await backfill_history(db, inst)
+    await query.edit_message_text(
+        f"✅ SIP `{sip.sip_id}` created: ₹{Decimal(sip.amount):,.0f} {sip.frequency.value} in *{esc(sip.scheme_name)}*.\n"
+        f"Use /sips to view it and record instalments.",
+        parse_mode="Markdown",
+    )
     return ConversationHandler.END
 
 
-def build_wizard_handlers() -> list[ConversationHandler]:
+# ---------------------------------------------------------------------------
+# Wiring
+# ---------------------------------------------------------------------------
+
+def _text() -> Any:
+    return filters.TEXT & ~filters.COMMAND
+
+
+def build_wizard_handlers(persistent: bool = False) -> list[ConversationHandler]:
+    """Build the three wizards. `persistent=True` requires an Application with persistence (webhook mode)."""
+    fallbacks = [
+        CommandHandler("cancel", cancel_wizard),
+        CallbackQueryHandler(cancel_wizard, pattern="^wiz_cancel$"),
+        CallbackQueryHandler(_stale_callback, pattern="^wiz_"),
+    ]
+    common: Dict[str, Any] = dict(fallbacks=fallbacks, allow_reentry=True, persistent=persistent)
+
     tx_conv = ConversationHandler(
         entry_points=[CommandHandler("add", add_tx_start)],
         states={
             TX_ASSET_TYPE: [CallbackQueryHandler(add_tx_asset_type, pattern="^wiz_tx_asset:")],
-            TX_INSTRUMENT: [MessageHandler(filters.TEXT & ~filters.COMMAND, add_tx_instrument)],
+            TX_INSTRUMENT: [
+                CallbackQueryHandler(add_tx_pick, pattern="^wiz_pick:"),
+                MessageHandler(_text(), add_tx_instrument),
+            ],
             TX_TYPE: [CallbackQueryHandler(add_tx_type, pattern="^wiz_tx_type:")],
-            TX_UNITS: [MessageHandler(filters.TEXT & ~filters.COMMAND, add_tx_units)],
-            TX_PRICE: [MessageHandler(filters.TEXT & ~filters.COMMAND, add_tx_price)],
-            TX_DATE: [MessageHandler(filters.TEXT & ~filters.COMMAND, add_tx_date)],
-            TX_CHARGES: [MessageHandler(filters.TEXT & ~filters.COMMAND, add_tx_charges)],
+            TX_UNITS: [MessageHandler(_text(), add_tx_units)],
+            TX_PRICE: [MessageHandler(_text(), add_tx_price)],
+            TX_DATE: [MessageHandler(_text(), add_tx_date)],
+            TX_CHARGES: [
+                CallbackQueryHandler(add_tx_charges_skip, pattern="^wiz_tx_charges:skip$"),
+                MessageHandler(_text(), add_tx_charges),
+            ],
             TX_CONFIRM: [CallbackQueryHandler(add_tx_confirm, pattern="^wiz_tx_confirm:")],
         },
-        fallbacks=[
-            CommandHandler("cancel", cancel_wizard),
-            CallbackQueryHandler(cancel_wizard, pattern="^wiz_cancel$"),
-        ],
+        name="tx_wizard",
+        **common,
     )
     alert_conv = ConversationHandler(
         entry_points=[CommandHandler("addalert", add_alert_start)],
         states={
-            AL_INSTRUMENT: [MessageHandler(filters.TEXT & ~filters.COMMAND, add_alert_instrument)],
+            AL_INSTRUMENT: [
+                CallbackQueryHandler(add_alert_pick, pattern="^wiz_pick:"),
+                MessageHandler(_text(), add_alert_instrument),
+            ],
             AL_CONDITION: [CallbackQueryHandler(add_alert_condition, pattern="^wiz_al_cond:")],
-            AL_THRESHOLD: [MessageHandler(filters.TEXT & ~filters.COMMAND, add_alert_threshold)],
+            AL_THRESHOLD: [MessageHandler(_text(), add_alert_threshold)],
             AL_FREQ: [CallbackQueryHandler(add_alert_freq, pattern="^wiz_al_freq:")],
             AL_REPEAT: [CallbackQueryHandler(add_alert_repeat, pattern="^wiz_al_rep:")],
         },
-        fallbacks=[
-            CommandHandler("cancel", cancel_wizard),
-            CallbackQueryHandler(cancel_wizard, pattern="^wiz_cancel$"),
-        ],
+        name="alert_wizard",
+        **common,
     )
     sip_conv = ConversationHandler(
         entry_points=[CommandHandler("addsip", add_sip_start)],
         states={
-            SIP_INSTRUMENT: [MessageHandler(filters.TEXT & ~filters.COMMAND, add_sip_instrument)],
-            SIP_AMOUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND, add_sip_amount)],
+            SIP_INSTRUMENT: [
+                CallbackQueryHandler(add_sip_pick, pattern="^wiz_pick:"),
+                MessageHandler(_text(), add_sip_instrument),
+            ],
+            SIP_AMOUNT: [MessageHandler(_text(), add_sip_amount)],
             SIP_FREQ: [CallbackQueryHandler(add_sip_freq, pattern="^wiz_sip_freq:")],
-            SIP_DAY: [MessageHandler(filters.TEXT & ~filters.COMMAND, add_sip_day)],
+            SIP_DAY: [MessageHandler(_text(), add_sip_day)],
+            SIP_CONFIRM: [CallbackQueryHandler(add_sip_confirm, pattern="^wiz_sip_confirm:")],
         },
-        fallbacks=[
-            CommandHandler("cancel", cancel_wizard),
-            CallbackQueryHandler(cancel_wizard, pattern="^wiz_cancel$"),
-        ],
+        name="sip_wizard",
+        **common,
     )
     return [tx_conv, alert_conv, sip_conv]

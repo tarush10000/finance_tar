@@ -71,6 +71,12 @@ class PortfolioService:
         if not instrument:
             raise ValueError(f"Instrument {instrument_id} not found")
 
+        if tx_type == TransactionType.SELL:
+            current = await self.holdings.get_by_instrument(instrument_id)
+            held = Decimal(current.total_units) if current else Decimal("0")
+            if units > held:
+                raise ValueError(f"Cannot sell {units} units; only {held} held")
+
         amount = (units * price_or_nav).quantize(Decimal("0.01"))
         tx = Transaction(
             tx_id=f"tx_{uuid.uuid4().hex[:12]}",
