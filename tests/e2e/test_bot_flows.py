@@ -260,3 +260,34 @@ async def test_zerodha_login_and_sync(monkeypatch, webhook):
     assert "Already in sync: `2`" in texts(r)
     await s.close()
     get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_zerodha_callback_endpoint(monkeypatch):
+    from httpx import ASGITransport, AsyncClient
+
+    from backend.app.main import app
+    from backend.app.services.zerodha_sync import ZerodhaSessionRepository
+
+    monkeypatch.setenv("ZERODHA_API_KEY", "key")
+    monkeypatch.setenv("ZERODHA_API_SECRET", "secret")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "")
+    monkeypatch.setenv("telegram_api_key", "")
+    get_settings.cache_clear()
+
+    async def exchange(self, rt):
+        if rt != "GOOD":
+            from backend.app.data_sources.zerodha_client import ZerodhaError
+
+            raise ZerodhaError("Invalid token")
+        return {"access_token": "tok", "user_name": "T"}
+
+    monkeypatch.setattr(ZerodhaClient, "exchange_request_token", exchange)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+        bad = await c.get("/api/v1/zerodha/callback", params={"request_token": "BAD", "status": "success"})
+        assert bad.status_code == 400 and "failed" in bad.text
+        ok = await c.get("/api/v1/zerodha/callback", params={"request_token": "GOOD", "status": "success"})
+        assert ok.status_code == 200 and "connected" in ok.text
+    sess = await ZerodhaSessionRepository(db_manager.db).get()
+    assert sess["access_token"] == "tok"
+    get_settings.cache_clear()

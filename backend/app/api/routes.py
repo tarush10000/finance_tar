@@ -4,6 +4,7 @@ import uuid
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
+from fastapi.responses import HTMLResponse
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel
 from telegram import Update
@@ -517,3 +518,47 @@ async def delete_webhook(x_api_key: Optional[str] = Header(default=None)) -> Dic
             json={"drop_pending_updates": False},
         )
     return resp.json()
+
+
+# ---------------------------------------------------------------------------
+# Zerodha Kite Connect login redirect target
+# ---------------------------------------------------------------------------
+
+def _zerodha_page(title: str, body: str, ok: bool) -> HTMLResponse:
+    color = "#16a34a" if ok else "#dc2626"
+    return HTMLResponse(
+        f"<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
+        f"<body style='font-family:system-ui;max-width:28rem;margin:4rem auto;padding:0 1rem'>"
+        f"<h2 style='color:{color}'>{title}</h2><p>{body}</p>",
+        status_code=200 if ok else 400,
+    )
+
+
+@router.get("/api/v1/zerodha/callback")
+async def zerodha_callback(request_token: Optional[str] = None, status: Optional[str] = None) -> HTMLResponse:
+    """Set this URL as the Redirect URL of your Kite Connect app; completes the login automatically."""
+    from backend.app.data_sources.zerodha_client import ZerodhaClient, ZerodhaError
+    from backend.app.database.repositories import BotStateRepository
+    from backend.app.services.zerodha_sync import ZerodhaSessionRepository
+
+    if status != "success" or not request_token:
+        return _zerodha_page("Zerodha login failed", "Kite did not return a request token. Try /zerodha again.", False)
+    try:
+        client = ZerodhaClient()
+        data = await client.exchange_request_token(request_token)
+    except ZerodhaError as exc:
+        return _zerodha_page("Zerodha login failed", f"{exc}. Tokens are single-use; start again with /zerodha.", False)
+
+    db = get_database()
+    await ZerodhaSessionRepository(db).save(data["access_token"], data.get("user_name", ""))
+    token = get_settings().resolved_telegram_token
+    if token:
+        from telegram import Bot
+
+        try:
+            async with Bot(token=token) as bot:
+                for chat in await BotStateRepository(db).list_all():
+                    await bot.send_message(chat.chat_id, "✅ Zerodha login successful. Send /zsync to import your holdings.")
+        except Exception:  # the page below still tells the user
+            pass
+    return _zerodha_page("Zerodha connected", "You can close this tab and return to Telegram. Send /zsync there.", True)

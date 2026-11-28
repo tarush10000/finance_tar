@@ -12,6 +12,7 @@ from backend.app.data_sources.zerodha_client import (
     ZerodhaSessionExpired,
     extract_request_token,
 )
+from backend.app.config import get_settings
 from backend.app.database.connection import get_database
 from backend.app.services.zerodha_sync import ZerodhaSessionRepository, ZerodhaSync
 from telegram_bot.handlers.commands import _is_authorized
@@ -37,14 +38,21 @@ async def cmd_zerodha(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     status = "no session yet"
     if sess:
         status = f"last login {sess['saved_at']:%d %b %H:%M} UTC (tokens expire daily ~6 AM IST)"
+    base = get_settings().backend_base_url.rstrip("/")
+    callback = f"{base}/api/v1/zerodha/callback"
+    auto = not base.startswith("http://localhost")
+    steps = (
+        "1. Tap *Log in to Zerodha* below and sign in.\n"
+        + (
+            "2. You'll land on a page saying *Zerodha connected*, and I'll message you here.\n"
+            if auto
+            else "2. Copy the *whole URL* you're redirected to and send `/zlogin <url>`.\n"
+        )
+        + "3. Send /zsync to import your stocks, ETFs and mutual funds.\n\n"
+        + f"Kite app Redirect URL should be: `{callback}`"
+    )
     await update.message.reply_text(
-        "🪁 *Zerodha*\n"
-        f"Status: {status}\n\n"
-        "1. Tap *Log in to Zerodha* below and sign in\n"
-        "2. After login you're redirected to your app's redirect URL. Copy that *whole URL* "
-        "(or just the `request_token` value).\n"
-        "3. Send `/zlogin <url or token>`\n"
-        "4. Send /zsync to import your stocks, ETFs and mutual funds.",
+        f"🪁 *Zerodha*\nStatus: {status}\n\n{steps}",
         parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔑 Log in to Zerodha", url=client.login_url)]]),
     )

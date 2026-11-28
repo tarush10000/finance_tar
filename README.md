@@ -53,8 +53,8 @@ docker compose up --build -d
 
 ## Zerodha import (optional)
 Needs a Kite Connect app (paid, https://developers.kite.trade). Set `ZERODHA_API_KEY` / `ZERODHA_API_SECRET`, and set the app's redirect URL to anything you can copy from (e.g. `https://127.0.0.1/`).
-1. `/zerodha` shows the login link. Log in, then copy the redirect URL.
-2. `/zlogin <redirect URL>` stores the session (Kite tokens expire daily, so repeat each day you want to sync).
+1. In your Kite app settings set **Redirect URL** to `https://<YOUR_VERCEL_APP>.vercel.app/api/v1/zerodha/callback` (and set `BACKEND_BASE_URL` to `https://<YOUR_VERCEL_APP>.vercel.app`). `/zerodha` shows the exact URL.
+2. `/zerodha` -> tap *Log in to Zerodha*. After you sign in, the callback page completes the login and the bot messages you. (Running locally without a public URL? Use a redirect like `https://127.0.0.1/`, then send the URL to `/zlogin <url>`.) Kite tokens expire daily, so repeat each day you want to sync.
 3. `/zsync` imports demat holdings (stocks **and ETFs**) and mutual fund holdings. Differences vs. your ledger are recorded as adjusting `zerodha_sync` transactions so quantity and average cost match Zerodha. Holdings not in Zerodha are left alone.
 Kite doesn't expose purchase dates, so imported positions are dated the sync day (XIRR for them is approximate).
 
