@@ -7,8 +7,15 @@ from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
 from backend.app.data_sources.zerodha_client import ZerodhaClient
-from backend.app.database.repositories import HoldingRepository
-from backend.app.models.schemas import Instrument, TransactionType
+from backend.app.database.repositories import HoldingRepository, WatchlistRepository
+from backend.app.models.schemas import (
+    Instrument,
+    SipFrequency,
+    SipSchedule,
+    SipStatus,
+    TransactionType,
+    WatchlistItem,
+)
 from backend.app.services.instrument_resolver import InstrumentResolver
 from backend.app.services.portfolio_service import PortfolioService
 from backend.app.utils.market_calendar import today_ist
@@ -51,6 +58,7 @@ class ZerodhaSync:
         self.resolver = resolver or InstrumentResolver(db)
         self.portfolio = PortfolioService(db)
         self.holdings = HoldingRepository(db)
+        self._held_by_name: Dict[str, Instrument] = {}
 
     async def _reconcile(self, inst: Instrument, qty: Decimal, avg: Decimal, last: Decimal) -> Optional[str]:
         """Bring the ledger position to Zerodha's quantity/average cost via an adjusting transaction."""
@@ -118,6 +126,7 @@ class ZerodhaSync:
             if not inst:
                 report["unmatched"].append(f"MF: {h.get('fund', h.get('tradingsymbol'))}")
                 continue
+            self._held_by_name[str(h.get("fund", "")).strip().lower()] = inst
             synced_ids.add(inst.id)
             change = await self._reconcile(
                 inst, qty, Decimal(str(h.get("average_price", 0))), Decimal(str(h.get("last_price", 0)))
@@ -126,8 +135,65 @@ class ZerodhaSync:
                 report["mf"].append(f"{inst.company_name[:30]} {change}")
             else:
                 report["unchanged"] += 1
+        await self._sync_sips(synced_ids, report)
         await self._remove_stale(synced_ids, report)
+        report["watching"] = await self._auto_watch(synced_ids)
         return report
+
+    async def _sync_sips(self, synced_ids: set, report: Dict[str, Any]) -> None:
+        """Import the SIPs set up on Coin so amounts and next dates are tracked automatically."""
+        report.setdefault("sips", [])
+        try:
+            rows = await self.client.mf_sips()
+        except Exception as exc:  # optional extra: never let it undo a holdings sync that already worked
+            logger.info("Zerodha SIPs unavailable: %s", exc)
+            report["unmatched"].append(f"SIPs skipped: {exc}")
+            return
+        for row in rows:
+            kite_id = str(row.get("sip_id") or "").strip()
+            if not kite_id:
+                continue
+            # A SIP row has no NAV to tell Growth from IDCW, so prefer the instrument already matched for the
+            # same fund name in your holdings; otherwise fall back to ISIN matching.
+            inst = self._held_by_name.get(str(row.get("fund", "")).strip().lower()) or await self._match_fund(
+                {"fund": row.get("fund", ""), "tradingsymbol": row.get("tradingsymbol", "")}
+            )
+            if not inst:
+                report["unmatched"].append(f"SIP: {row.get('fund') or kite_id}")
+                continue
+            synced_ids.add(inst.id)
+            status = {"ACTIVE": SipStatus.ACTIVE, "PAUSED": SipStatus.PAUSED}.get(
+                str(row.get("status", "")).upper(), SipStatus.CANCELLED
+            )
+            freq = {"WEEKLY": SipFrequency.WEEKLY, "QUARTERLY": SipFrequency.QUARTERLY}.get(
+                str(row.get("frequency", "")).upper(), SipFrequency.MONTHLY
+            )
+            amount = str(Decimal(str(row.get("instalment_amount") or 0)).normalize())
+            created = str(row.get("created") or "")[:10] or today_ist().isoformat()
+            sip_id = f"zsip_{kite_id}"
+            existing = await self.portfolio.sips.get_by_id(sip_id)
+            sip = existing or SipSchedule(
+                sip_id=sip_id, instrument_id=inst.id, scheme_name=inst.company_name,
+                amount=amount, start_date=created, source="zerodha",
+            )
+            changed = existing is None or (existing.amount, existing.status) != (amount, status)
+            sip.instrument_id, sip.scheme_name = inst.id, inst.company_name
+            sip.amount, sip.status, sip.frequency = amount, status, freq
+            sip.day_of_month = int(row.get("instalment_day") or sip.day_of_month or 1)
+            sip.completed_instalments = row.get("completed_instalments")
+            sip.next_instalment = (str(row.get("next_instalment") or "")[:10] or None)
+            await self.portfolio.sips.upsert(sip)
+            if changed:
+                report["sips"].append(f"{inst.company_name[:28]} ₹{Decimal(amount):,.0f} ({status.value.lower()})")
+
+    async def _auto_watch(self, synced_ids: set) -> int:
+        """Put every synced holding under watch (without touching entries you edited yourself)."""
+        watch = WatchlistRepository(self.db)
+        added = 0
+        for inst_id in synced_ids:
+            if await watch.add_if_missing(WatchlistItem(instrument_id=inst_id, notes="zerodha")):
+                added += 1
+        return added
 
     async def _remove_stale(self, synced_ids: set, report: Dict[str, Any]) -> None:
         """Undo positions created purely by earlier syncs that Zerodha no longer reports.

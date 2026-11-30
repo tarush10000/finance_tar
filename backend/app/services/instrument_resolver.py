@@ -97,9 +97,42 @@ class InstrumentResolver:
             logger.info("MFapi search failed for %s: %s", query, exc)
             return []
 
+    async def resolve_fund_by_name(self, query: str) -> Optional[Instrument]:
+        """Best mutual fund for a free-text name; prefers the Direct + Growth variant of the closest name."""
+        import difflib
+        import re
+
+        # MFapi does substring matching ("hdfc mid cap" misses "HDFC Mid-Cap ..."), so back off to
+        # shorter queries and let the similarity ranking below pick the right one.
+        words = query.split()
+        results: list = []
+        for n in range(len(words), 1 if len(words) > 1 else 0, -1):
+            results = await self.search_funds(" ".join(words[:n]))
+            if results:
+                break
+        if not results:
+            return None
+        strip = re.compile(r"\b(direct|regular|plan|growth|idcw|dividend|option|payout|reinvestment|monthly|annual|bonus)\b|[-()]", re.I)
+
+        def base(s: str) -> str:
+            return re.sub(r"\s+", " ", strip.sub(" ", s)).strip().lower()
+
+        want = base(query)
+
+        def rank(r: dict) -> tuple:
+            return (
+                r.get("plan") == "Direct" and r.get("option") == "Growth",
+                r.get("option") == "Growth",
+                difflib.SequenceMatcher(None, want, base(r["scheme_name"])).ratio(),
+                -len(r["scheme_name"]),
+            )
+
+        best = max(results, key=rank)
+        return await self.ensure_fund(best["scheme_code"], best["scheme_name"])
+
     # ---- generic ------------------------------------------------------
     async def resolve_any(self, query: str) -> Optional[Instrument]:
-        """Registry first; then numeric => fund code, else try as a stock ticker."""
+        """Registry first; then numeric => fund code, else a stock ticker, else a fund name."""
         q = query.strip()
         if not q:
             return None
@@ -111,4 +144,7 @@ class InstrumentResolver:
             return matches[0]
         if q.isdigit():
             return await self.ensure_fund(q)
-        return await self.ensure_stock(q)
+        stock = await self.ensure_stock(q)
+        if stock:
+            return stock
+        return await self.resolve_fund_by_name(q)

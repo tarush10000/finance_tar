@@ -8,7 +8,7 @@ _MD_SPECIAL = re.compile(r"([_*`\[])")
 
 def esc(value: Any) -> str:
     """Escape text for Telegram legacy Markdown so fund/company names can't break parsing."""
-    return _MD_SPECIAL.sub(r"\\1", str(value))
+    return _MD_SPECIAL.sub(r"\\\1", str(value))
 
 
 async def backfill_history(db: Any, instrument: Any, days: int = 400) -> None:

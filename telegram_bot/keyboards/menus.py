@@ -8,33 +8,45 @@ from backend.app.models.schemas import Instrument
 
 
 def home_menu_keyboard() -> InlineKeyboardMarkup:
+    """Six buttons. Everything occasional lives under 'More'."""
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("📊 My portfolio", callback_data="nav:portfolio"),
-                InlineKeyboardButton("➕ Add investment", callback_data="menu:add"),
+                InlineKeyboardButton("📊 Portfolio", callback_data="nav:portfolio"),
+                InlineKeyboardButton("🔄 SIPs", callback_data="nav:sips"),
             ],
             [
-                InlineKeyboardButton("📈 Stocks & ETFs", callback_data="nav:stocks:0"),
+                InlineKeyboardButton("🔎 Look up a fund/stock", callback_data="menu:price"),
+                InlineKeyboardButton("👀 Watchlist", callback_data="nav:watchlist"),
+            ],
+            [
+                InlineKeyboardButton("🪁 Sync Zerodha", callback_data="menu:zsync"),
+                InlineKeyboardButton("⋯ More", callback_data="menu:more"),
+            ],
+        ]
+    )
+
+
+def more_menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("➕ Add investment", callback_data="menu:add"),
                 InlineKeyboardButton("🏦 Mutual funds", callback_data="nav:funds:0"),
             ],
             [
-                InlineKeyboardButton("🔄 SIPs", callback_data="nav:sips"),
-                InlineKeyboardButton("🔎 Check a price", callback_data="menu:price"),
-            ],
-            [
-                InlineKeyboardButton("⏰ Set alert", callback_data="menu:addalert"),
+                InlineKeyboardButton("📈 Stocks & ETFs", callback_data="nav:stocks:0"),
                 InlineKeyboardButton("🔔 My alerts", callback_data="nav:alerts"),
             ],
             [
+                InlineKeyboardButton("📄 Reports", callback_data="nav:reports"),
                 InlineKeyboardButton("📚 Learn", callback_data="learn:menu"),
-                InlineKeyboardButton("❓ Help", callback_data="nav:help"),
             ],
             [
-                InlineKeyboardButton("👀 Watchlist", callback_data="nav:watchlist"),
-                InlineKeyboardButton("📄 Reports", callback_data="nav:reports"),
+                InlineKeyboardButton("⚙️ Settings", callback_data="nav:settings"),
+                InlineKeyboardButton("❓ Help", callback_data="nav:help"),
             ],
-            [InlineKeyboardButton("⚙️ Settings", callback_data="nav:settings")],
+            [InlineKeyboardButton("🏠 Home", callback_data="nav:home")],
         ]
     )
 
@@ -90,31 +102,39 @@ def paginated_instruments_keyboard(
     return InlineKeyboardMarkup(rows)
 
 
-def asset_detail_keyboard(instrument_id: str, is_stock: bool) -> InlineKeyboardMarkup:
+def asset_detail_keyboard(
+    instrument_id: str, is_stock: bool, advanced: bool = False, watched: bool = False
+) -> InlineKeyboardMarkup:
+    """One chart toolbar (pick a period) instead of four chart types; the rest sits behind 'Advanced'."""
     chart_type = "price" if is_stock else "nav"
     rows = [
         [
-            InlineKeyboardButton("1M", callback_data=f"chart:{chart_type}:{instrument_id}:1M"),
-            InlineKeyboardButton("3M", callback_data=f"chart:{chart_type}:{instrument_id}:3M"),
-            InlineKeyboardButton("6M", callback_data=f"chart:{chart_type}:{instrument_id}:6M"),
-            InlineKeyboardButton("1Y", callback_data=f"chart:{chart_type}:{instrument_id}:1Y"),
+            InlineKeyboardButton(f"📈 {p}", callback_data=f"chart:{chart_type}:{instrument_id}:{p}")
+            for p in ("1M", "6M", "1Y", "5Y")
         ],
         [
-            InlineKeyboardButton("🔬 Advanced indicators", callback_data=f"asset:adv:{instrument_id}"),
-            InlineKeyboardButton("📊 Technical chart", callback_data=f"chart:tech:{instrument_id}:6M"),
+            InlineKeyboardButton("📉 Falls & recoveries", callback_data=f"chart:drawdown:{instrument_id}:5Y"),
         ],
         [
-            InlineKeyboardButton("📉 Drawdown", callback_data=f"chart:drawdown:{instrument_id}:1Y"),
-        ],
-        [
-            InlineKeyboardButton("⏰ Add Alert", callback_data=f"asset:alert:{instrument_id}"),
-            InlineKeyboardButton("➕ Add Transaction", callback_data=f"asset:tx:{instrument_id}"),
-        ],
-        [
-            InlineKeyboardButton("👀 Watch", callback_data=f"watch:add:{instrument_id}"),
-            InlineKeyboardButton("🏠 Home", callback_data="nav:home"),
+            InlineKeyboardButton("➕ Add transaction", callback_data=f"asset:tx:{instrument_id}"),
+            InlineKeyboardButton(
+                "🚫 Stop watching" if watched else "👀 Watch",
+                callback_data=f"watch:{'remove_detail' if watched else 'add'}:{instrument_id}",
+            ),
         ],
     ]
+    if not is_stock:
+        rows.insert(1, [InlineKeyboardButton("🏅 Is this fund any good?", callback_data=f"fund:score:{instrument_id}")])
+    if advanced:
+        rows.append(
+            [
+                InlineKeyboardButton("📊 Technical chart", callback_data=f"chart:tech:{instrument_id}:6M"),
+                InlineKeyboardButton("⏰ Add alert", callback_data=f"asset:alert:{instrument_id}"),
+            ]
+        )
+    else:
+        rows.append([InlineKeyboardButton("🔬 Advanced", callback_data=f"asset:adv:{instrument_id}")])
+    rows.append([InlineKeyboardButton("🏠 Home", callback_data="nav:home")])
     return InlineKeyboardMarkup(rows)
 
 

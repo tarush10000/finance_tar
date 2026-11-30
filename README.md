@@ -51,11 +51,35 @@ python scripts/e2e_bot_check.py webhook    # Vercel style (fresh app per update)
 docker compose up --build -d
 ```
 
+## Is this fund any good? (`/fund`)
+`/fund parag parikh flexi cap` (or the **🏅** button on any fund, or on a SIP) builds a plain-English scorecard from the fund's full NAV history. Each check is a yes / no / can't-tell with a one-line reason:
+- **Track record** (3+ years), **Cost** (expense ratio from AMFI; judged on the plan you hold) and **Plan** (flags Regular vs Direct and the ₹ you'd save).
+- **Beats its benchmark** over 5 years (3 if younger), **Consistent, not lucky** (share of rolling 3-year periods it beat the index), **Return for the risk taken** (Sharpe vs benchmark) and **Holds up in falling months** (downside capture).
+- Index funds are judged on tracking error and cost instead. Overseas/FoF/debt funds only get cost and plan checks.
+
+The headline (Strong / Good / Average / Weak) is based on the *performance* checks; a fund that trails its benchmark is capped at Average, and a card never says "Strong" if performance couldn't be judged. Benchmarks are NSE index ETFs from Yahoo (Nifty 50, Next 50, Midcap 100, Smallcap 250). Expense ratios come from AMFI's public TER data, downloaded one fund house at a time and cached in MongoDB for ~3 weeks. If a fund's name can't be matched exactly, the expense ratio is shown as "not found" rather than guessed. A screening aid, not advice.
+
+## Automation (what runs when)
+| What | How | When |
+|---|---|---|
+| **Market-hours check** (index drops, 52-week-high drawdown, big moves in your stocks/ETFs/gold) | External scheduler calls `GET /api/v1/cron/market-check` | Every 10-15 min, Mon-Fri (the endpoint itself exits outside 9:15-15:30 IST) |
+| **Nightly update** (prices, NAVs, indicators, snapshot, alerts, daily summary) | Vercel cron `/api/v1/cron/nightly` | 23:00 IST Mon-Fri (AMFI NAVs are published ~9-11 pm) |
+| **Weekly digest** | Vercel cron `/api/v1/cron/weekly-digest` | Sunday 09:00 IST |
+
+### Setting up the 10-15 minute check (cron-job.org, free)
+Vercel's free plan only runs daily crons, so use any external scheduler:
+1. Create a job at https://cron-job.org with URL `https://<YOUR_VERCEL_APP>.vercel.app/api/v1/cron/market-check`.
+2. Schedule: every 10 (or 15) minutes, Mon-Fri, 09:00-15:45 (time zone Asia/Kolkata).
+3. Under *Advanced → Headers* add `Authorization: Bearer <CRON_SECRET>`. Set `CRON_SECRET` in Vercel to a long random value first (if it is blank the endpoint is open to anyone).
+4. Test it once with `?force=true` appended to the URL (runs regardless of market hours).
+
+Alerts are de-duplicated in MongoDB (`monitor_state`), so extra or repeated calls are harmless. Running locally with `python -m telegram_bot.bot` does this automatically every 10 minutes.
+
 ## Zerodha import (optional)
 Needs a Kite Connect app (paid, https://developers.kite.trade). Set `ZERODHA_API_KEY` / `ZERODHA_API_SECRET`, and set the app's redirect URL to anything you can copy from (e.g. `https://127.0.0.1/`).
 1. In your Kite app settings set **Redirect URL** to `https://<YOUR_VERCEL_APP>.vercel.app/api/v1/zerodha/callback` (and set `BACKEND_BASE_URL` to `https://<YOUR_VERCEL_APP>.vercel.app`). `/zerodha` shows the exact URL.
 2. `/zerodha` -> tap *Log in to Zerodha*. After you sign in, the callback page completes the login and the bot messages you. (Running locally without a public URL? Use a redirect like `https://127.0.0.1/`, then send the URL to `/zlogin <url>`.) Kite tokens expire daily, so repeat each day you want to sync.
-3. `/zsync` imports demat holdings (stocks **and ETFs**) and mutual fund holdings. Differences vs. your ledger are recorded as adjusting `zerodha_sync` transactions so quantity and average cost match Zerodha. Holdings not in Zerodha are left alone.
+3. `/zsync` imports demat holdings (stocks **and ETFs**), mutual fund holdings **and your Coin SIPs** (amount, day, status, next instalment). Differences vs. your ledger are recorded as adjusting `zerodha_sync` transactions so quantity and average cost match Zerodha. Holdings not in Zerodha are left alone. Everything synced is put on the watchlist automatically. Imported SIPs show the fund's real value; changing or pausing them is done on Coin, then `/zsync` again.
 Kite doesn't expose purchase dates, so imported positions are dated the sync day (XIRR for them is approximate).
 
 ## Notes

@@ -29,10 +29,11 @@ NOT_CONFIGURED = (
 async def cmd_zerodha(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_authorized(update):
         return
+    msg = update.effective_message
     try:
         client = ZerodhaClient()
     except ZerodhaNotConfigured:
-        await update.message.reply_text(NOT_CONFIGURED, parse_mode="Markdown")
+        await msg.reply_text(NOT_CONFIGURED, parse_mode="Markdown")
         return
     sess = await ZerodhaSessionRepository(get_database()).get()
     status = "no session yet"
@@ -51,7 +52,7 @@ async def cmd_zerodha(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         + "3. Send /zsync to import your stocks, ETFs and mutual funds.\n\n"
         + f"Kite app Redirect URL should be: `{callback}`"
     )
-    await update.message.reply_text(
+    await msg.reply_text(
         f"🪁 *Zerodha*\nStatus: {status}\n\n{steps}",
         parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔑 Log in to Zerodha", url=client.login_url)]]),
@@ -90,24 +91,25 @@ async def cmd_zsync(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_authorized(update):
         return
     db = get_database()
+    msg = update.effective_message  # works for both /zsync and the "Sync Zerodha" button
     try:
         client = ZerodhaClient()
     except ZerodhaNotConfigured:
-        await update.message.reply_text(NOT_CONFIGURED, parse_mode="Markdown")
+        await msg.reply_text(NOT_CONFIGURED, parse_mode="Markdown")
         return
     sess = await ZerodhaSessionRepository(db).get()
     if not sess:
-        await update.message.reply_text("Not logged in to Zerodha. Use /zerodha first.")
+        await msg.reply_text("Not logged in to Zerodha. Use /zerodha first.")
         return
     client.access_token = sess["access_token"]
-    await update.message.reply_text("⏳ Syncing from Zerodha…")
+    await msg.reply_text("⏳ Syncing from Zerodha…")
     try:
         report = await ZerodhaSync(db, client).sync()
     except ZerodhaSessionExpired:
-        await update.message.reply_text("🔒 Zerodha session expired (tokens last one day). Log in again with /zerodha.")
+        await msg.reply_text("🔒 Zerodha session expired (tokens last one day). Log in again with /zerodha.")
         return
     except ZerodhaError as exc:
-        await update.message.reply_text(f"❌ Zerodha error: {exc}")
+        await msg.reply_text(f"❌ Zerodha error: {exc}")
         return
     lines = ["✅ *Zerodha sync complete*",
              f"Stocks/ETFs checked: `{report['etf_or_equity_count']}` | Already in sync: `{report['unchanged']}`"]
@@ -115,9 +117,13 @@ async def cmd_zsync(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         lines.append("Stocks/ETFs updated: " + ", ".join(esc(x) for x in report["equity"][:20]))
     if report["mf"]:
         lines.append("Funds updated: " + ", ".join(esc(x) for x in report["mf"][:20]))
+    if report.get("sips"):
+        lines.append("SIPs updated: " + ", ".join(esc(x) for x in report["sips"][:20]))
     if report.get("removed"):
         lines.append("Removed stale positions: " + ", ".join(esc(x) for x in report["removed"]))
     if report["unmatched"]:
         lines.append("⚠️ Not imported: " + "; ".join(esc(x) for x in report["unmatched"][:10]))
-    lines.append("Use /portfolio, /stocks or /funds to review.")
-    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+    if report.get("watching"):
+        lines.append(f"👀 Now watching `{report['watching']}` new holding(s) automatically.")
+    lines.append("Use /portfolio to review.")
+    await msg.reply_text("\n".join(lines), parse_mode="Markdown")

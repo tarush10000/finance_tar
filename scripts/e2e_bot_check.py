@@ -31,7 +31,8 @@ async def main(webhook: bool) -> int:
 
     r = await s.say("/start"); check("/start", "Welcome" in texts(r), texts(r))
     r = await s.say("/help"); check("/help", "/addsip" in texts(r), texts(r))
-    r = await s.say("/home"); check("/home", "Main Menu" in texts(r))
+    r = await s.say("/home"); check("/home (6 buttons)", "Main Menu" in texts(r) and len(buttons(r)) == 6, texts(r))
+    r = await s.press("menu:more"); check("More menu", "menu:add" in buttons(r) and "learn:menu" in buttons(r), texts(r))
     r = await s.say("/markets"); t = texts(r); check("/markets (index quotes)", "NIFTY 50: `" in t, t)
 
     # ---- /add stock
@@ -107,11 +108,19 @@ async def main(webhook: bool) -> int:
     check("/price auto-registers + detail", "RELIANCE" in t and "1-year range" in t, t)
     for kind in ("price:stock_nse_reliance:6M", "tech:stock_nse_reliance:6M", "drawdown:stock_nse_reliance:1Y"):
         r2 = await s.press("chart:" + kind); check(f"chart {kind.split(':')[0]}", r2[-1]["method"] == "sendPhoto", texts(r2))
-    r = await s.press("watch:add:stock_nse_reliance"); check("watch add", "watchlist" in texts(r))
+    r = await s.press("watch:add:stock_nse_reliance"); check("watch add flips the button", "watch:remove_detail:stock_nse_reliance" in buttons(r), texts(r))
     r = await s.say("/watchlist"); check("/watchlist", "RELIANCE" in texts(r), texts(r))
     r = await s.press("watch:remove:stock_nse_reliance"); check("watch remove", "empty" in texts(r), texts(r))
     r = await s.say("/price 119551"); check("/price fund", "NAV" in texts(r), texts(r))
     r = await s.press("chart:nav:mf_119551:1Y"); check("chart nav", r[-1]["method"] == "sendPhoto", texts(r))
+    r = await s.press("chart:nav:mf_119551:5Y"); check("chart nav 5Y (backfills history) + caption", r[-1]["method"] == "sendPhoto" and "over this period" in texts(r), texts(r))
+    r = await s.press("chart:price:stock_nse_reliance:5Y"); check("chart price 5Y + your avg cost caption", r[-1]["method"] == "sendPhoto", texts(r))
+
+    # ---- fund scorecard (real MFapi + Yahoo benchmark + AMFI expense ratios)
+    r = await s.say("/fund parag parikh flexi cap"); t = texts(r)
+    check("/fund scorecard", "Beats its benchmark" in t and "Cost" in t and "% a year in the Direct plan" in t, t)
+    check("/fund shows verdict", any(v in t for v in ("Strong", "Good", "Average", "Weak")), t)
+    r = await s.press("fund:score:mf_119551"); check("scorecard button on a fund", "Cost" in texts(r), texts(r))
     r = await s.say("/compare TCS INFY"); check("/compare chart", r[-1]["method"] == "sendPhoto", texts(r))
     r = await s.press("chart:allocation"); check("allocation chart", r[-1]["method"] == "sendPhoto", texts(r))
     r = await s.press("chart:portfolio_history"); check("history chart handled", r[-1]["method"] in ("sendPhoto", "sendMessage"), texts(r))

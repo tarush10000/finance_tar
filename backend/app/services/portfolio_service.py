@@ -331,6 +331,32 @@ class PortfolioService:
         quote = await self.data_service.get_latest_quote(inst) if inst else None
         latest_nav = quote.price if quote and quote.price > 0 else 0.0
 
+        if sip.source == "zerodha":
+            # Imported SIPs have no per-instalment records: report the whole fund holding instead.
+            holding = await self.holdings.get_by_instrument(sip.instrument_id)
+            units = float(holding.total_units) if holding else 0.0
+            invested = float(holding.total_invested) if holding else 0.0
+            value = units * latest_nav if latest_nav > 0 else invested
+            return {
+                "sip_id": sip.sip_id,
+                "scheme_name": sip.scheme_name,
+                "amount": float(sip.amount),
+                "frequency": sip.frequency.value,
+                "status": sip.status.value,
+                "source": "zerodha",
+                "from_holding": True,
+                "allotted_count": sip.completed_instalments or 0,
+                "missed_count": 0,
+                "pending_count": 0,
+                "total_contributed": round(invested, 2),
+                "total_units": round(units, 4),
+                "latest_nav": latest_nav,
+                "current_value": round(value, 2),
+                "return_pct": round(calculate_absolute_return(invested, value), 2) if invested > 0 else None,
+                "next_instalment": sip.next_instalment,
+                "xirr_pct": None,
+            }
+
         allotted = [i for i in sip.instalments if i.status == InstalmentStatus.ALLOTTED]
         missed = [i for i in sip.instalments if i.status == InstalmentStatus.MISSED]
         pending = [i for i in sip.instalments if i.status in (InstalmentStatus.SCHEDULED, InstalmentStatus.PAID, InstalmentStatus.PENDING)]

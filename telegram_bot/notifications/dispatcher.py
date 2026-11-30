@@ -2,14 +2,24 @@
 
 import asyncio
 import logging
-from typing import Any
+from datetime import date, timedelta
+from typing import Any, List, Optional, Tuple
 
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import Forbidden, RetryAfter, TelegramError
 
-from backend.app.database.repositories import AlertRepository, BotStateRepository
-from backend.app.models.schemas import AlertEvent, DeliveryStatus
+from backend.app.database.repositories import (
+    AlertRepository,
+    BotStateRepository,
+    InstrumentRepository,
+    NavRepository,
+    PriceRepository,
+    SnapshotRepository,
+)
+from backend.app.models.schemas import AlertEvent, DeliveryStatus, InstrumentType
 from backend.app.services.portfolio_service import PortfolioService
+from backend.app.utils.market_calendar import today_ist
+from telegram_bot.utils import esc as escape_md
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +95,86 @@ async def deliver_pending_alerts(bot: Bot, db: Any, max_retries: int = 3) -> int
                 retry_count=event.retry_count + 1,
             )
     return delivered
+
+
+async def _week_return_pct(db: Any, inst: Any, today: date) -> Optional[float]:
+    """% change over the last ~7 days from cached prices / NAVs."""
+    start = (today - timedelta(days=14)).isoformat()
+    if inst.type == InstrumentType.STOCK:
+        pairs = [(p.date, p.close) for p in await PriceRepository(db).get_series(inst.id, start)]
+    else:
+        pairs = [(n.date, n.nav) for n in await NavRepository(db).get_series(inst.id, start)]
+    if len(pairs) < 2:
+        return None
+    cutoff = (today - timedelta(days=7)).isoformat()
+    base = [v for d, v in pairs if d <= cutoff]
+    ref = base[-1] if base else pairs[0][1]
+    if ref <= 0:
+        return None
+    return (pairs[-1][1] - ref) / ref * 100.0
+
+
+async def build_weekly_digest(db: Any, today: Optional[date] = None) -> str:
+    today = today or today_ist()
+    summary = await PortfolioService(db).get_portfolio_summary()
+    if summary["current_value"] <= 0:
+        return "📅 *Weekly digest*\n\nNothing to report yet. Import your holdings with /zsync."
+
+    lines = ["📅 *Your week in investing*", ""]
+    snaps = await SnapshotRepository(db).list_all()
+    cutoff = (today - timedelta(days=7)).isoformat()
+    older = [s for s in snaps if s.date <= cutoff]
+    if older:
+        prev = older[-1]
+        # market movement only: strip out money you added during the week
+        added = summary["net_invested"] - prev.total_invested
+        move = summary["current_value"] - prev.current_value - added
+        pct = move / prev.current_value * 100.0 if prev.current_value > 0 else 0.0
+        sign = "+" if move >= 0 else "-"
+        lines.append(f"{'🟢' if move >= 0 else '🔴'} This week: `{sign}₹{abs(move):,.0f}` (`{pct:+.2f}%`) from market moves")
+    lines.append(f"💰 Worth `₹{summary['current_value']:,.0f}` · overall `{summary['return_pct']:+.1f}%` on `₹{summary['net_invested']:,.0f}` invested")
+    if summary.get("xirr_pct") is not None:
+        lines.append(f"📈 Yearly growth rate (XIRR): `{summary['xirr_pct']}%`")
+
+    inst_repo = InstrumentRepository(db)
+    movers: List[Tuple[str, float]] = []
+    for h in summary["holdings"]:
+        inst = await inst_repo.get_by_id(h["instrument_id"])
+        if not inst:
+            continue
+        wk = await _week_return_pct(db, inst, today)
+        if wk is not None:
+            movers.append((h["symbol"] if inst.type == InstrumentType.STOCK else h["name"][:28], wk))
+    if movers:
+        movers.sort(key=lambda x: x[1], reverse=True)
+        best = [f"▲ {escape_md(n)} `{v:+.1f}%`" for n, v in movers[:3] if v > 0]
+        worst = [f"▼ {escape_md(n)} `{v:+.1f}%`" for n, v in movers[::-1][:3] if v < 0]
+        if best:
+            lines += ["", "*Best this week*"] + best
+        if worst:
+            lines += ["", "*Weakest this week*"] + worst
+
+    review = [h for h in summary["holdings"] if h["return_pct"] <= -10]
+    if review:
+        lines += ["", "🔎 *Worth a look* (down 10%+ from what you paid)"]
+        lines += [f"• {escape_md(h['name'][:32])} `{h['return_pct']:+.1f}%`" for h in review[:5]]
+        lines.append("_Down isn't automatically bad for a long-term holding. Check /sips and the fund's chart before acting._")
+    lines += ["", "_Tracking aid only, not financial advice._"]
+    return "\n".join(lines)
+
+
+async def send_weekly_digest(bot: Bot, db: Any) -> int:
+    text = await build_weekly_digest(db)
+    sent = 0
+    for c in await BotStateRepository(db).list_all():
+        if not c.notifications_enabled:
+            continue
+        try:
+            await bot.send_message(chat_id=c.chat_id, text=text, parse_mode="Markdown")
+            sent += 1
+        except Exception as exc:
+            logger.warning("Failed weekly digest to %s: %s", c.chat_id, exc)
+    return sent
 
 
 async def send_daily_summary(bot: Bot, db: Any) -> int:

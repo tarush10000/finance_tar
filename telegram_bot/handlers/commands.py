@@ -22,11 +22,19 @@ from backend.app.database.repositories import (
     WatchlistRepository,
 )
 from backend.app.ingestion.data_service import MarketDataService
-from backend.app.models.schemas import AlertState, Instrument, InstrumentType, SipStatus, WatchlistItem
+from backend.app.models.schemas import (
+    AlertState,
+    Instrument,
+    InstrumentType,
+    SipStatus,
+    TransactionType,
+    WatchlistItem,
+)
 from backend.app.services.instrument_resolver import InstrumentResolver
 from backend.app.services.portfolio_service import PortfolioService
 from backend.app.utils.market_calendar import today_ist
 from telegram_bot.charts.generator import (
+    chart_caption,
     render_allocation_chart,
     render_comparison_chart,
     render_drawdown_chart,
@@ -39,6 +47,7 @@ from telegram_bot.utils import esc
 from telegram_bot.keyboards.menus import (
     asset_detail_keyboard,
     home_menu_keyboard,
+    more_menu_keyboard,
     paginated_instruments_keyboard,
     portfolio_keyboard,
     reports_keyboard,
@@ -144,10 +153,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "👋 *Welcome!* I help you keep track of your investments in Indian stocks, ETFs and mutual funds, "
         "and I explain things in plain English.\n\n"
         "*Getting started*\n"
-        "1️⃣ Tap *➕ Add investment* to record something you bought (or /zerodha to import from Zerodha)\n"
-        "2️⃣ Tap *📊 My portfolio* to see how you're doing\n"
-        "3️⃣ Tap *⏰ Set alert* and I'll message you when a price moves\n\n"
-        "New to investing? Tap *📚 Learn* for simple explanations.\n"
+        "1️⃣ Tap *🪁 Sync Zerodha* to import your stocks, ETFs, funds. They're watched automatically\n"
+        "2️⃣ Tap *📊 Portfolio* to see how you're doing, and open any holding for a chart\n"
+        "3️⃣ Relax. I'll message you at night, once a week, and only during market hours if something big moves\n\n"
+        "New to investing? *⋯ More → 📚 Learn* has simple explanations.\n"
         "_I only track and explain, I can't buy or sell anything for you, and this isn't financial advice._"
     )
     await update.message.reply_text(text, reply_markup=home_menu_keyboard(), parse_mode="Markdown")
@@ -173,6 +182,7 @@ HELP_TEXT = (
     "/zerodha — import everything from Zerodha\n\n"
     "*Look things up*\n"
     "/price TCS — price of any stock or fund (try a name, e.g. /price parag parikh)\n"
+    "/fund parag parikh — is this mutual fund any good? (cost, returns vs index, consistency, risk)\n"
     "/compare TCS INFY — which did better over 6 months\n"
     "/watchlist — things you're just watching\n"
     "/markets — is the market open? Nifty and Sensex\n\n"
@@ -245,6 +255,29 @@ async def _edit(query: Any, text: str, **kwargs: Any) -> None:
 # View builders: each returns (text, keyboard) so slash commands and buttons share them
 # ---------------------------------------------------------------------------
 
+async def _detail_keyboard(db: Any, inst: Any, advanced: bool = False) -> InlineKeyboardMarkup:
+    watched = any(w.instrument_id == inst.id for w in await WatchlistRepository(db).list_all())
+    return asset_detail_keyboard(inst.id, inst.type == InstrumentType.STOCK, advanced=advanced, watched=watched)
+
+
+async def _position_overlay(db: Any, instrument_id: str) -> Tuple[Any, list]:
+    """(average cost, [(date, price)] of your own purchases) to draw on a chart."""
+    holding = await PortfolioService(db).holdings.get_by_instrument(instrument_id)
+    avg_cost = float(holding.avg_cost) if holding and float(holding.total_units) > 0 else None
+    buys = []
+    if avg_cost:
+        txs = await TransactionRepository(db).list_by_instrument(instrument_id)
+        reversed_ids = {t.reversal_of_tx_id for t in txs if t.reversal_of_tx_id}
+        for t in txs:
+            if (
+                t.transaction_type in (TransactionType.BUY, TransactionType.SIP_ALLOTMENT)
+                and t.tx_id not in reversed_ids
+                and t.source != "zerodha_sync"  # sync adjustments carry the sync day, not a real purchase date
+            ):
+                buys.append((t.date, float(t.price_or_nav)))
+    return avg_cost, buys
+
+
 async def _holdings_view(kind: str, page: int = 0) -> Tuple[str, Any]:
     db = get_database()
     inst_type = InstrumentType.STOCK if kind == "stocks" else InstrumentType.MUTUAL_FUND
@@ -278,10 +311,31 @@ async def _sips_view() -> Tuple[str, Any]:
     sips = await svc.sips.list_all()
     if not sips:
         return "No SIPs configured. Use /addsip to create one.", home_menu_keyboard()
-    lines = ["🔄 *SIP SCHEDULES*\n"]
+    lines = ["🔄 *SIP SCHEDULES*"]
+    monthly = sum(
+        float(s.amount) * {"WEEKLY": 52 / 12, "QUARTERLY": 1 / 3}.get(s.frequency.value, 1)
+        for s in sips if s.status == SipStatus.ACTIVE
+    )
+    if monthly:
+        lines.append(f"_Active SIPs total about ₹{monthly:,.0f} a month._")
+    lines.append("")
     rows = []
     for s in sips:
         summ = await svc.get_sip_summary(s)
+        label = s.scheme_name[:18]
+        if summ.get("from_holding"):
+            ret = f" ({summ['return_pct']:+.1f}%)" if summ.get("return_pct") is not None else ""
+            nxt = f"\n  Next instalment: {summ['next_instalment']}" if summ.get("next_instalment") else ""
+            lines.append(
+                f"• *{esc(summ['scheme_name'][:45])}* (`{summ['status']}`)\n"
+                f"  ₹{summ['amount']:,.0f} {summ['frequency'].lower()} on day {s.day_of_month}{nxt}\n"
+                f"  You've put in ₹{summ['total_contributed']:,.0f} → worth ₹{summ['current_value']:,.0f}{ret}"
+            )
+            rows.append([
+                InlineKeyboardButton(f"🏅 Check: {label}", callback_data=f"fund:score:{s.instrument_id}"),
+                InlineKeyboardButton("📈 Chart", callback_data=f"chart:nav:{s.instrument_id}:1Y"),
+            ])
+            continue  # amount/pause/cancel are managed on Coin; changing them here would not change the real SIP
         xirr = f"{summ['xirr_pct']}%" if summ["xirr_pct"] is not None else "N/A"
         lines.append(
             f"• *{esc(summ['scheme_name'][:45])}* (`{summ['status']}`)\n"
@@ -290,9 +344,9 @@ async def _sips_view() -> Tuple[str, Any]:
             f"Units: {summ['total_units']:g}\n"
             f"  Value: ₹{summ['current_value']:,.2f} | XIRR: {xirr}"
         )
-        label = s.scheme_name[:18]
         row = [InlineKeyboardButton(f"➕ Instalment: {label}", callback_data=f"sip:inst:{s.sip_id}")]
         rows.append(row)
+        rows.append([InlineKeyboardButton(f"🏅 Check: {label}", callback_data=f"fund:score:{s.instrument_id}")])
         if s.status == SipStatus.ACTIVE:
             rows.append([
                 InlineKeyboardButton("⏸ Pause", callback_data=f"sip:pause:{s.sip_id}"),
@@ -303,6 +357,8 @@ async def _sips_view() -> Tuple[str, Any]:
                 InlineKeyboardButton("▶️ Resume", callback_data=f"sip:resume:{s.sip_id}"),
                 InlineKeyboardButton("🛑 Cancel", callback_data=f"sip:cancel:{s.sip_id}"),
             ])
+    if any(s.source == "zerodha" for s in sips):
+        lines.append("\n_Amounts and pausing for these SIPs are managed on Zerodha Coin; /zsync refreshes them._")
     rows.append([InlineKeyboardButton("🏠 Home", callback_data="nav:home")])
     return "\n".join(lines), InlineKeyboardMarkup(rows)
 
@@ -311,7 +367,11 @@ async def _watchlist_view() -> Tuple[str, Any]:
     db = get_database()
     items = await WatchlistRepository(db).list_all()
     if not items:
-        return "Your watchlist is empty. Open any asset (e.g. /price TCS) and tap *Watch*.", home_menu_keyboard()
+        return (
+            "Your watchlist is empty. Everything you import with *🪁 Sync Zerodha* is watched automatically, "
+            "or look up any asset (e.g. /price TCS) and tap *Watch*.",
+            home_menu_keyboard(),
+        )
     inst_repo = InstrumentRepository(db)
     data_svc = MarketDataService(db)
     lines = ["👀 *WATCHLIST*\n"]
@@ -541,9 +601,100 @@ async def cmd_price(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     await update.message.reply_text(
         await _asset_detail_text(inst),
-        reply_markup=asset_detail_keyboard(inst.id, inst.type == InstrumentType.STOCK),
+        reply_markup=await _detail_keyboard(get_database(), inst),
         parse_mode="Markdown",
     )
+
+
+VERDICT_ICON = {"Strong": "✅", "Good": "🟢", "Average": "🟡", "Weak, worth reviewing": "🔴"}
+
+
+def scorecard_text(card: Dict[str, Any]) -> str:
+    """Plain-English fund scorecard (legacy Markdown)."""
+    meta = " · ".join(
+        x for x in (
+            (card.get("category") or "").split(" - ")[-1] or None,
+            f"{card['age_years']:.0f} years old" if card.get("age_years") else None,
+            f"{card['plan']} plan" if card.get("plan") else None,
+        ) if x
+    )
+    lines = [f"🏅 *{esc(card['name'])}*", esc(meta), ""]
+    if card["verdict"] in VERDICT_ICON:
+        lines.append(f"{VERDICT_ICON[card['verdict']]} *{esc(card['verdict'])}* — passes {card['passed']} of {card['total']} checks")
+    else:
+        lines.append(f"ℹ️ *{esc(card['verdict'])}*")
+    if card.get("verdict_reason"):
+        lines.append(f"_{esc(card['verdict_reason'])}_")
+    lines.append("")
+    for c in card["checks"]:
+        mark = "✅" if c["ok"] else ("⚠️" if c["ok"] is False else "➖")
+        lines.append(f"{mark} *{esc(c['title'])}*\n    {esc(c['detail'])}")
+    ret, bret = card.get("returns") or {}, card.get("bench_returns") or {}
+    if any(v is not None for v in ret.values()):
+        lines += ["", "*Returns per year*"]
+        for k in ("1Y", "3Y", "5Y"):
+            if ret.get(k) is not None:
+                vs = f"   _({esc(card['benchmark'])}: {bret[k]:.1f}%)_" if bret.get(k) is not None else ""
+                lines.append(f"{k}: `{ret[k]:.1f}%`{vs}")
+    roll = card.get("rolling_3y")
+    if roll:
+        lines.append(f"Any 3-year stretch: typically `{roll['median']:.0f}%` a year, worst `{roll['worst']:.0f}%`")
+    risk = card.get("risk") or {}
+    if risk.get("max_drawdown_3y"):
+        lines.append(f"Biggest fall in the last 3 years: `{risk['max_drawdown_3y']:.0f}%`")
+    saving = (card.get("cost") or {}).get("annual_saving_inr")
+    if saving:
+        lines.append(f"💡 Switching to Direct could save about `₹{saving:,.0f}` a year on your holding.")
+    if card.get("bench_yield_pct"):
+        lines.append(f"_Benchmark includes an assumed {card['bench_yield_pct']:g}% a year of dividends, since index prices leave them out._")
+    lines.append("\n_Past returns don't guarantee future ones. A screening aid, not advice._")
+    return "\n".join(lines)
+
+
+def scorecard_keyboard(instrument_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("📈 5Y chart", callback_data=f"chart:nav:{instrument_id}:5Y"),
+            InlineKeyboardButton("👀 Watch", callback_data=f"watch:add:{instrument_id}"),
+        ],
+        [InlineKeyboardButton("🏠 Home", callback_data="nav:home")],
+    ])
+
+
+async def _send_scorecard(message: Any, inst: Any) -> None:
+    from backend.app.services.scorecard_service import ScorecardService
+
+    if inst.type != InstrumentType.MUTUAL_FUND:
+        await message.reply_text("Scorecards are for mutual funds. For a stock, use /price and the chart.")
+        return
+    wait = await message.reply_text("⏳ Crunching the fund's full history…")
+    try:
+        card = await ScorecardService(get_database()).scorecard(inst)
+        text = scorecard_text(card)
+    except Exception as exc:
+        logger.warning("Scorecard failed for %s: %s", inst.id, exc)
+        await wait.edit_text("Couldn't build the scorecard right now (data source unavailable). Try again in a bit.")
+        return
+    await wait.edit_text(text, reply_markup=scorecard_keyboard(inst.id), parse_mode="Markdown")
+
+
+async def cmd_fund(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update):
+        return
+    if not context.args:
+        await update.message.reply_text(
+            "Usage: `/fund parag parikh flexi cap` (a name or scheme code).\n"
+            "I'll check cost, returns vs the index, consistency and risk, and explain each in plain English.",
+            parse_mode="Markdown",
+        )
+        return
+    q_txt = " ".join(context.args).strip()
+    resolver = InstrumentResolver(get_database())
+    inst = await (resolver.ensure_fund(q_txt) if q_txt.isdigit() else resolver.resolve_fund_by_name(q_txt))
+    if not inst:
+        await update.message.reply_text(f"Couldn't find a mutual fund matching `{esc(q_txt)}`.", parse_mode="Markdown")
+        return
+    await _send_scorecard(update.message, inst)
 
 
 async def cmd_compare(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -653,8 +804,34 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if data == "menu:price":
         await query.message.reply_text(
-            "🔎 Type /price followed by a name or ticker, for example:\n/price TCS\n/price parag parikh\n/price NIFTYBEES"
+            "🔎 Type /price followed by a name or ticker, for example:\n/price TCS\n/price parag parikh\n/price NIFTYBEES\n\n"
+            "Want to know if a *fund* is any good? Use /fund, e.g. /fund parag parikh flexi cap",
+            parse_mode="Markdown",
         )
+        return
+
+    if data.startswith("fund:score:"):
+        inst = await InstrumentRepository(db).get_by_id(data.split(":", 2)[2])
+        if not inst:
+            await query.message.reply_text("Fund not found.")
+            return
+        await _send_scorecard(query.message, inst)
+        return
+
+    if data == "menu:more":
+        await _edit(query, "⋯ *More*", reply_markup=more_menu_keyboard(), parse_mode="Markdown")
+        return
+
+    if data == "menu:zsync":
+        from telegram_bot.handlers.zerodha import cmd_zsync
+
+        await cmd_zsync(update, context)
+        return
+
+    if data == "menu:zerodha":
+        from telegram_bot.handlers.zerodha import cmd_zerodha
+
+        await cmd_zerodha(update, context)
         return
 
     if data.startswith("asset:adv:"):
@@ -663,7 +840,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await _edit(
                 query,
                 await _asset_detail_text(inst, advanced=True),
-                reply_markup=asset_detail_keyboard(inst.id, inst.type == InstrumentType.STOCK),
+                reply_markup=await _detail_keyboard(db, inst, advanced=True),
                 parse_mode="Markdown",
             )
         return
@@ -722,7 +899,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await _edit(
             query,
             await _asset_detail_text(inst),
-            reply_markup=asset_detail_keyboard(inst.id, inst.type == InstrumentType.STOCK),
+            reply_markup=await _detail_keyboard(db, inst),
             parse_mode="Markdown",
         )
         return
@@ -735,10 +912,21 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.message.reply_text("Use /add to record a transaction.")
         return
 
-    if data.startswith("watch:add:"):
+    if data.startswith("watch:add:") or data.startswith("watch:remove_detail:"):
         inst_id = data.split(":", 2)[2]
-        await WatchlistRepository(db).add(WatchlistItem(instrument_id=inst_id))
-        await query.message.reply_text(f"👀 Added `{inst_id}` to watchlist.", parse_mode="Markdown")
+        repo = WatchlistRepository(db)
+        if data.startswith("watch:add:"):
+            await repo.add(WatchlistItem(instrument_id=inst_id))
+        else:
+            await repo.remove(inst_id)
+        inst = await InstrumentRepository(db).get_by_id(inst_id)
+        if inst:  # redraw the detail card so the button flips Watch <-> Stop watching
+            await _edit(
+                query,
+                await _asset_detail_text(inst),
+                reply_markup=await _detail_keyboard(db, inst),
+                parse_mode="Markdown",
+            )
         return
 
     if data.startswith("watch:remove:"):
@@ -804,6 +992,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if not inst:
             await query.message.reply_text("Instrument not found.")
             return
+        avg_cost, buys = await _position_overlay(db, inst_id)
         days = PERIOD_DAYS.get(period, 180)
         end_d = today_ist().isoformat()
         start_d = (today_ist() - timedelta(days=days)).isoformat()
@@ -827,10 +1016,16 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         elif chart_kind == "drawdown":
             img = render_drawdown_chart(inst.symbol, dates, closes)
         elif chart_kind == "nav":
-            img = render_nav_chart(inst.company_name, inst.scheme_code or inst.symbol, dates, closes, period, freshness.value)
+            img = render_nav_chart(
+                inst.company_name, inst.scheme_code or inst.symbol, dates, closes, period, freshness.value,
+                avg_cost=avg_cost, buys=buys,
+            )
         else:
-            img = render_price_chart(inst.symbol, dates, closes, period, freshness.value, highs, lows)
-        await query.message.reply_photo(photo=img, caption=f"{inst.symbol} — {period} ({freshness.value})")
+            img = render_price_chart(
+                inst.symbol, dates, closes, period, freshness.value, highs, lows, avg_cost=avg_cost, buys=buys
+            )
+        label = inst.symbol if inst.type == InstrumentType.STOCK else inst.company_name[:40]
+        await query.message.reply_photo(photo=img, caption=chart_caption(label, period, dates, closes, avg_cost))
         return
 
     if data.startswith("report:"):

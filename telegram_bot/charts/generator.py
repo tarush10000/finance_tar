@@ -50,6 +50,80 @@ def _to_png_bytes(fig: plt.Figure) -> io.BytesIO:
     return buf
 
 
+def _overlay_position(
+    ax: plt.Axes,
+    dates: List[str],
+    avg_cost: Optional[float],
+    buys: Optional[List[Tuple[str, float]]],
+) -> None:
+    """Draw the investor's own average cost and buy points on a chart."""
+    if avg_cost and avg_cost > 0:
+        ax.axhline(avg_cost, color=ACCENT_AMBER, linestyle="--", linewidth=1.3, label=f"Your average cost ₹{avg_cost:,.2f}")
+    if buys and dates:
+        lo, hi = dates[0], dates[-1]
+        pts = [(d, p) for d, p in buys if lo <= d <= hi]
+        if pts:
+            ax.scatter(
+                pd.to_datetime([d for d, _ in pts]), [p for _, p in pts],
+                color=ACCENT_PURPLE, edgecolor=TEXT_COLOR, s=46, zorder=5, label="Your purchases",
+            )
+
+
+def drawdown_info(dates: List[str], values: List[float]) -> Dict[str, object]:
+    """Worst peak-to-trough fall in the series, and whether/when it recovered."""
+    s = pd.Series(values, dtype=float)
+    if len(s) < 2:
+        return {"max_dd": 0.0}
+    peak = s.cummax()
+    dd = (s - peak) / peak * 100.0
+    t_idx = int(dd.values.argmin())
+    p_idx = int(s.iloc[: t_idx + 1].values.argmax())
+    recovered = None
+    for i in range(t_idx, len(s)):
+        if s.iloc[i] >= s.iloc[p_idx]:
+            recovered = dates[i]
+            break
+    return {
+        "max_dd": abs(float(dd.iloc[t_idx])),
+        "peak": dates[p_idx],
+        "trough": dates[t_idx],
+        "recovered": recovered,
+    }
+
+
+def _fmt_month(d: str) -> str:
+    return pd.Timestamp(d).strftime("%b %Y")
+
+
+def chart_caption(
+    symbol: str,
+    period: str,
+    dates: List[str],
+    values: List[float],
+    avg_cost: Optional[float] = None,
+) -> str:
+    """Plain-English summary shown under a chart."""
+    if len(values) < 2 or values[0] <= 0:
+        return f"{symbol} — {period}"
+    first, last, high = values[0], values[-1], max(values)
+    chg = (last - first) / first * 100.0
+    lines = [f"{symbol} · {period}", f"{'Up' if chg >= 0 else 'Down'} {abs(chg):.1f}% over this period (₹{first:,.2f} → ₹{last:,.2f})."]
+    below_high = (high - last) / high * 100.0
+    lines.append("Right at its high for this period." if below_high < 1 else f"Now {below_high:.1f}% below its high for this period.")
+    info = drawdown_info(dates, values)
+    if info["max_dd"] >= 5:
+        tail = (
+            f"recovered by {_fmt_month(str(info['recovered']))}"
+            if info.get("recovered")
+            else "not fully recovered yet"
+        )
+        lines.append(f"Worst fall: {info['max_dd']:.0f}% ({_fmt_month(str(info['peak']))} → {_fmt_month(str(info['trough']))}), {tail}.")
+    if avg_cost and avg_cost > 0:
+        mine = (last - avg_cost) / avg_cost * 100.0
+        lines.append(f"You paid ₹{avg_cost:,.2f} on average → you're {'up' if mine >= 0 else 'down'} {abs(mine):.1f}%.")
+    return "\n".join(lines)
+
+
 def render_price_chart(
     symbol: str,
     dates: List[str],
@@ -58,6 +132,8 @@ def render_price_chart(
     freshness: str,
     highs: Optional[List[float]] = None,
     lows: Optional[List[float]] = None,
+    avg_cost: Optional[float] = None,
+    buys: Optional[List[Tuple[str, float]]] = None,
 ) -> io.BytesIO:
     fig, ax = plt.subplots(figsize=(9, 5))
     _apply_theme(fig, ax)
@@ -66,6 +142,7 @@ def render_price_chart(
     ax.plot(dt_index, closes, color=ACCENT_BLUE, linewidth=2.0, label="Close (₹)")
     if highs and lows and len(highs) == len(closes):
         ax.fill_between(dt_index, lows, highs, color=ACCENT_BLUE, alpha=0.12, label="Day Range")
+    _overlay_position(ax, dates, avg_cost, buys)
 
     ax.set_title(f"{symbol} — Price ({period_label})", fontsize=13, fontweight="bold", pad=12)
     ax.set_ylabel("Price (INR ₹)")
@@ -134,6 +211,8 @@ def render_nav_chart(
     navs: List[float],
     period_label: str,
     freshness: str,
+    avg_cost: Optional[float] = None,
+    buys: Optional[List[Tuple[str, float]]] = None,
 ) -> io.BytesIO:
     fig, ax = plt.subplots(figsize=(9, 5))
     _apply_theme(fig, ax)
@@ -141,6 +220,7 @@ def render_nav_chart(
     dt_index = pd.to_datetime(dates)
     ax.plot(dt_index, navs, color=ACCENT_GREEN, linewidth=2.0, label="NAV (₹)")
     ax.fill_between(dt_index, navs, min(navs), color=ACCENT_GREEN, alpha=0.10)
+    _overlay_position(ax, dates, avg_cost, buys)
 
     short_name = scheme_name[:48] + "..." if len(scheme_name) > 48 else scheme_name
     ax.set_title(f"{short_name} ({scheme_code}) — {period_label}", fontsize=11.5, fontweight="bold")

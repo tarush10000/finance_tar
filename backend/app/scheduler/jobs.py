@@ -124,7 +124,7 @@ class SchedulerManager:
         )
         self.scheduler.add_job(
             lambda: self._run_guarded("daily_nav_sync", self.sync_funds_job),
-            CronTrigger(hour=21, minute=30, timezone=IST),
+            CronTrigger(hour=23, minute=0, timezone=IST),  # AMFI NAVs land ~9-11pm
             id="daily_nav_sync",
             replace_existing=True,
         )
@@ -142,7 +142,7 @@ class SchedulerManager:
         )
         self.scheduler.add_job(
             lambda: self._run_guarded("portfolio_snapshot", self.portfolio_snapshot_job),
-            CronTrigger(hour=22, minute=0, timezone=IST),
+            CronTrigger(hour=23, minute=30, timezone=IST),
             id="portfolio_snapshot",
             replace_existing=True,
         )

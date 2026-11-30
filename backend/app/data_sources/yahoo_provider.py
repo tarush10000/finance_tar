@@ -158,6 +158,16 @@ class YahooFinanceProvider(MarketDataProvider):
             if start_date <= r["date"] <= end_date
         ]
 
+    async def get_close_series(self, symbol: str, start_date: str, end_date: str) -> List[tuple]:
+        """[(iso_date, close)] only. For benchmarks: index history can carry zero opens/volumes in early
+        years, which the full OHLCV model (get_historical) rightly rejects but closes don't need."""
+        await self.rate_limiter.acquire()
+        try:
+            rows = await asyncio.to_thread(self._history_sync, symbol, start_date, end_date)
+        except Exception as exc:
+            raise ProviderError(f"Yahoo history failed for {symbol}: {exc}") from exc
+        return [(r["date"], r["close"]) for r in rows if r["close"] and r["close"] > 0 and start_date <= r["date"] <= end_date]
+
     # -- search / metadata -----------------------------------------------
     def _info_sync(self, symbol: str) -> Optional[Dict[str, Any]]:
         t = yf.Ticker(symbol)

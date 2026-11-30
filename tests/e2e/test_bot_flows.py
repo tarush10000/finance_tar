@@ -242,9 +242,19 @@ async def test_zerodha_login_and_sync(monkeypatch, webhook):
     async def mf_holdings(self):
         return [{"fund": "Test Flexi Cap Fund - Direct Plan - Growth", "quantity": 20.5, "average_price": 40.0, "last_price": 50.0}]
 
+    sips = [
+        {"sip_id": "1111", "fund": "Test Flexi Cap Fund - Direct Plan - Growth", "tradingsymbol": "INF0TEST",
+         "instalment_amount": 5000, "frequency": "monthly", "instalment_day": 7, "status": "ACTIVE",
+         "completed_instalments": 14, "next_instalment": "2026-12-07", "created": "2025-10-07 10:00:00"},
+    ]
+
+    async def mf_sips(self):
+        return sips
+
     monkeypatch.setattr(ZerodhaClient, "exchange_request_token", exchange)
     monkeypatch.setattr(ZerodhaClient, "holdings", holdings)
     monkeypatch.setattr(ZerodhaClient, "mf_holdings", mf_holdings)
+    monkeypatch.setattr(ZerodhaClient, "mf_sips", mf_sips)
 
     s = BotSession(webhook_mode=webhook)
     r = await s.say("/zsync")
@@ -258,10 +268,21 @@ async def test_zerodha_login_and_sync(monkeypatch, webhook):
     assert "sync complete" in t and "TCS" in t and "NOSUCH" in t
     r = await s.say("/stocks")
     assert "Qty: `5`" in texts(r) and "Avg: `₹90.00`" in texts(r)
+    assert "SIPs updated" in t and "₹5,000" in t and "Now watching" in t  # SIP imported + holdings auto-watched
     r = await s.say("/funds")
     assert "Qty: `20.5`" in texts(r)
+    r = await s.say("/sips")
+    st = texts(r)
+    assert "₹5,000 monthly on day 7" in st and "Next instalment: 2026-12-07" in st and "worth ₹1,025" in st
+    assert not any(b.startswith(("sip:pause", "sip:cancel", "sip:inst")) for b in buttons(r))  # managed on Coin
+    assert any(b.startswith("fund:score:") for b in buttons(r))
+    r = await s.say("/watchlist")
+    assert "TCS" in texts(r)
     r = await s.say("/zsync")  # idempotent: nothing to adjust the second time
-    assert "Already in sync: `2`" in texts(r)
+    assert "Already in sync: `2`" in texts(r) and "SIPs updated" not in texts(r)
+    sips[0]["instalment_amount"] = 7500  # raise the SIP on Coin
+    r = await s.say("/zsync")
+    assert "SIPs updated" in texts(r) and "₹7,500" in texts(r)
     await s.close()
     get_settings.cache_clear()
 
@@ -338,6 +359,9 @@ async def test_zerodha_mf_picks_growth_by_isin_and_removes_stale(monkeypatch):
         async def holdings(self):
             return []
 
+        async def mf_sips(self):
+            return []
+
         async def mf_holdings(self):
             return [{"fund": "HDFC Flexi Cap Fund - Direct Plan", "tradingsymbol": "ISIN_GROWTH",
                      "quantity": 0.6, "average_price": 2430.0, "last_price": 2410.0}]
@@ -354,7 +378,10 @@ async def test_zerodha_mf_picks_growth_by_isin_and_removes_stale(monkeypatch):
 async def test_beginner_friendly_flows():
     s = BotSession()
     r = await s.say("/start")
-    assert "Getting started" in texts(r) and "menu:add" in buttons(r) and "learn:menu" in buttons(r)
+    assert "Getting started" in texts(r) and "menu:zsync" in buttons(r) and "menu:more" in buttons(r)
+    assert len(buttons(r)) <= 6  # streamlined home screen
+    r = await s.press("menu:more")
+    assert "menu:add" in buttons(r) and "learn:menu" in buttons(r)
     r = await s.say("/help")
     assert "What can I do" in texts(r) and "/learn" in texts(r)
     r = await s.say("/learn")
@@ -403,3 +430,53 @@ async def test_reset_clears_everything():
     assert "starting fresh" in texts(r)
     assert "Nothing here yet" in texts(await s.say("/portfolio"))
     await s.close()
+
+
+@pytest.mark.asyncio
+async def test_fund_scorecard_command_and_buttons(monkeypatch):
+    from backend.app.data_sources.amfi_ter import AmfiTerProvider
+
+    async def ter(self, fund_house, scheme_name):
+        assert fund_house == "Test AMC"
+        return {"direct_ter": 0.7, "regular_ter": 1.4, "date": "2026-11-26", "name": "Test Flexi Cap Fund", "category": "x"}
+
+    async def no_meta(self, code):  # category/plan come from the name; give the fund an equity category
+        return {"scheme_name": "Test Flexi Cap Fund - Direct Plan - Growth", "fund_house": "Test AMC",
+                "scheme_category": "Equity Scheme - Flexi Cap Fund"} if code == "119551" else {}
+
+    monkeypatch.setattr(AmfiTerProvider, "lookup", ter)
+    monkeypatch.setattr(MfapiProvider, "get_scheme_meta", no_meta)
+
+    s = BotSession()
+    r = await s.say("/fund")
+    assert "Usage" in texts(r)
+    r = await s.say("/fund test flexi cap")
+    t = texts(r)
+    assert "Test Flexi Cap Fund" in t and "Cost" in t and "0.70% a year in the Direct plan" in t
+    assert "Plan" in t and "Past returns don't guarantee" in t
+    assert "chart:nav:mf_119551:5Y" in buttons(r)  # follow-up 5Y chart button
+    r = await s.say("/fund 119551")  # scheme codes work too
+    assert "Test Flexi Cap Fund" in texts(r)
+
+    # the same card is reachable from the fund's detail screen
+    r = await s.say("/price test flexi")
+    assert "fund:score:mf_119551" in buttons(r)
+    r = await s.press("fund:score:mf_119551")
+    assert "Cost" in texts(r)
+
+    # stocks get a helpful redirect instead of a scorecard
+    r = await s.say("/price tcs")
+    assert not any(b.startswith("fund:score:") for b in buttons(r))
+    from backend.app.database.repositories import InstrumentRepository
+
+    tcs = (await InstrumentRepository(db_manager.db).find_by_symbol_or_code("TCS"))[0]
+    r = await s.press(f"fund:score:{tcs.id}")
+    assert "mutual funds" in texts(r)
+    await s.close()
+
+    async def nothing(self, q):
+        return []
+
+    monkeypatch.setattr(MfapiProvider, "get_instruments", nothing)
+    r = await BotSession().say("/fund zzzz nothing")
+    assert "Couldn't find a mutual fund" in texts(r)
