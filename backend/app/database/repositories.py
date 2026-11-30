@@ -218,6 +218,15 @@ class WatchlistRepository:
         )
         return item
 
+    async def add_if_missing(self, item: WatchlistItem) -> bool:
+        """Add without overwriting an existing entry's notes/target. Returns True if newly added."""
+        if await self.col.find_one({"instrument_id": item.instrument_id}):
+            return False
+        await self.col.update_one(
+            {"instrument_id": item.instrument_id}, {"$setOnInsert": item.model_dump()}, upsert=True
+        )
+        return True
+
     async def remove(self, instrument_id: str) -> bool:
         res = await self.col.delete_one({"instrument_id": instrument_id})
         return int(getattr(res, "deleted_count", 0)) > 0

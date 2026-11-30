@@ -423,6 +423,84 @@ async def cron_evaluate_alerts() -> Dict[str, Any]:
     return {"status": "ok", "triggered": len(events), "delivered": delivered}
 
 
+@router.get("/api/v1/cron/market-check", dependencies=[Depends(verify_cron_secret)])
+async def cron_market_check(force: bool = False) -> Dict[str, Any]:
+    """Call every 10-15 minutes from an external scheduler (e.g. cron-job.org).
+
+    Exits immediately outside NSE market hours, so it is safe to schedule around the clock.
+    `?force=true` runs the check regardless of market hours (for testing).
+    """
+    from backend.app.alerts.market_monitor import MarketMonitor
+    from backend.app.utils.market_calendar import is_market_open
+
+    if not force and not is_market_open():
+        return {"status": "skipped", "reason": "market closed"}
+    settings = get_settings()
+    if not settings.resolved_telegram_token:
+        return {"status": "skipped", "reason": "Telegram token not configured"}
+    from telegram import Bot
+
+    bot = Bot(token=settings.resolved_telegram_token)
+    async with bot:
+        return await MarketMonitor(get_database()).run(bot, force=force)
+
+
+@router.get("/api/v1/cron/nightly", dependencies=[Depends(verify_cron_secret)])
+async def cron_nightly() -> Dict[str, Any]:
+    """After-close job: refresh prices and NAVs (published ~9-11pm), indicators, snapshot, alerts, summary."""
+    from backend.app.scheduler.jobs import SchedulerManager
+    from backend.app.utils.market_calendar import is_trading_day
+
+    if not is_trading_day(today_ist()):
+        return {"status": "skipped", "reason": "not a trading day"}
+    db = get_database()
+    mgr = SchedulerManager(db)
+    steps: Dict[str, str] = {}
+    for name, fn in (
+        ("stocks", mgr.sync_stocks_job),
+        ("funds", mgr.sync_funds_job),
+        ("indicators", mgr.update_indicators_job),
+        ("snapshot", mgr.portfolio_snapshot_job),
+    ):
+        try:
+            await fn()
+            steps[name] = "ok"
+        except Exception as exc:  # one failing step must not block the summary
+            steps[name] = f"error: {exc}"
+    settings = get_settings()
+    if settings.resolved_telegram_token:
+        from telegram import Bot
+        from telegram_bot.notifications.dispatcher import deliver_pending_alerts, send_daily_summary
+
+        bot = Bot(token=settings.resolved_telegram_token)
+        async with bot:
+            try:
+                await AlertEngine(db).evaluate_all_active()
+                await deliver_pending_alerts(bot, db)
+                steps["alerts"] = "ok"
+            except Exception as exc:
+                steps["alerts"] = f"error: {exc}"
+            try:
+                steps["summary_sent"] = str(await send_daily_summary(bot, db))
+            except Exception as exc:
+                steps["summary_sent"] = f"error: {exc}"
+    return {"status": "ok", "job": "nightly", "steps": steps}
+
+
+@router.get("/api/v1/cron/weekly-digest", dependencies=[Depends(verify_cron_secret)])
+async def cron_weekly_digest() -> Dict[str, Any]:
+    settings = get_settings()
+    if not settings.resolved_telegram_token:
+        return {"status": "skipped", "reason": "Telegram token not configured"}
+    from telegram import Bot
+    from telegram_bot.notifications.dispatcher import send_weekly_digest
+
+    bot = Bot(token=settings.resolved_telegram_token)
+    async with bot:
+        sent = await send_weekly_digest(bot, get_database())
+    return {"status": "ok", "sent": sent}
+
+
 @router.get("/api/v1/cron/daily-summary", dependencies=[Depends(verify_cron_secret)])
 async def cron_daily_summary() -> Dict[str, Any]:
     settings = get_settings()

@@ -92,5 +92,9 @@ class ZerodhaClient:
     async def mf_holdings(self) -> List[Dict[str, Any]]:
         return await self._request("GET", "/mf/holdings")
 
+    async def mf_sips(self) -> List[Dict[str, Any]]:
+        """Mutual fund SIPs set up on Coin (amount, day, status, next instalment)."""
+        return await self._request("GET", "/mf/sips")
+
     async def positions(self) -> Dict[str, List[Dict[str, Any]]]:
         return await self._request("GET", "/portfolio/positions")

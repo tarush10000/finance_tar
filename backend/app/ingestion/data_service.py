@@ -171,12 +171,23 @@ class MarketDataService:
         latest_expected = latest_trading_day(today_ist() - timedelta(days=1)).isoformat()
 
         needs_fetch = force_refresh or not existing or existing[-1].date < latest_expected
+
+        # Partly cached history (e.g. only the last year) must be backfilled when a longer range is asked
+        # for. A fund younger than the range would otherwise be re-fetched forever, so remember the attempt.
+        backfill_key = f"{instrument.id}:{self.mfapi.name}:fund_nav_backfill"
+        backfill = False
+        if existing and not force_refresh and existing[0].date > (date.fromisoformat(start_date) + timedelta(days=10)).isoformat():
+            marker = await self.sync_meta.get(backfill_key)
+            if not marker or (marker.last_synced_date or "") > start_date:
+                backfill = True
+                needs_fetch = True
+
         if not needs_fetch:
             return existing, DataFreshness.LAST_CLOSE, warnings
 
         fetch_start = (
             (date.fromisoformat(existing[-1].date) + timedelta(days=1)).isoformat()
-            if existing and not force_refresh
+            if existing and not force_refresh and not backfill
             else start_date
         )
 
@@ -197,6 +208,18 @@ class MarketDataService:
                 )
             )
             freshness = DataFreshness.LAST_CLOSE
+            if backfill:
+                await self.sync_meta.upsert(
+                    SyncMetadata(
+                        sync_key=backfill_key,
+                        instrument_id=instrument.id,
+                        provider=self.mfapi.name,
+                        data_type="fund_nav_backfill",
+                        last_synced_date=start_date,  # earliest date we have asked for
+                        status="OK",
+                        records_synced=inserted,
+                    )
+                )
         except Exception as exc:
             logger.warning("MFapi historical fetch failed for %s: %s", instrument.id, exc)
             warnings.append(f"Provider unavailable ({exc}); serving cached data.")

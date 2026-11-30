@@ -252,6 +252,9 @@ class SipSchedule(BaseModel):
     end_date: Optional[str] = None
     step_up_percent: float = 0.0
     status: SipStatus = SipStatus.ACTIVE
+    source: str = "manual"  # "zerodha" for SIPs imported from Kite (values come from the fund holding)
+    completed_instalments: Optional[int] = None
+    next_instalment: Optional[str] = None
     instalments: List[SipInstalment] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=datetime.utcnow)
     updated_at: datetime = Field(default_factory=datetime.utcnow)

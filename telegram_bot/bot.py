@@ -19,6 +19,7 @@ from telegram_bot.conversations.wizards import build_wizard_handlers
 from telegram_bot.handlers.commands import (
     cmd_alerts,
     cmd_compare,
+    cmd_fund,
     cmd_funds,
     cmd_help,
     cmd_learn,
@@ -65,6 +66,7 @@ async def post_init(application: Application) -> None:
         BotCommand("cancel", "Cancel the current wizard"),
         BotCommand("addalert", "Create an alert rule"),
         BotCommand("price", "Quick stock/fund quote & chart"),
+        BotCommand("fund", "Is this mutual fund any good? Scorecard"),
         BotCommand("zerodha", "Connect Zerodha (login steps)"),
         BotCommand("zsync", "Import Zerodha holdings, ETFs & funds"),
         BotCommand("compare", "Compare stocks or funds"),
@@ -82,6 +84,13 @@ async def post_shutdown(application: Application) -> None:
 
 async def poll_pending_alerts_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     await deliver_pending_alerts(context.bot, get_database())
+
+
+async def market_monitor_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Local/long-polling equivalent of the external /cron/market-check call (no-op outside market hours)."""
+    from backend.app.alerts.market_monitor import MarketMonitor
+
+    await MarketMonitor(get_database()).run(context.bot)
 
 
 async def cmd_cancel_idle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -129,6 +138,7 @@ def build_telegram_application(token: str, webhook_mode: bool = False) -> Applic
     app.add_handler(CommandHandler("settings", cmd_settings))
     app.add_handler(CommandHandler("price", cmd_price))
     app.add_handler(CommandHandler("compare", cmd_compare))
+    app.add_handler(CommandHandler("fund", cmd_fund))
     app.add_handler(CommandHandler("zerodha", cmd_zerodha))
     app.add_handler(CommandHandler("zlogin", cmd_zlogin))
     app.add_handler(CommandHandler("zsync", cmd_zsync))
@@ -149,6 +159,7 @@ def main() -> None:
     app = build_telegram_application(token, webhook_mode=False)
     if app.job_queue:
         app.job_queue.run_repeating(poll_pending_alerts_job, interval=60, first=15)
+        app.job_queue.run_repeating(market_monitor_job, interval=600, first=45)
 
     logger.info("Starting Telegram bot long polling...")
     app.run_polling(drop_pending_updates=True)
