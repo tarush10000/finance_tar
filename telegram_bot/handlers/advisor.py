@@ -7,6 +7,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
 from backend.app.analysis.fund_screener import SCREENS
+from backend.app.analysis.plan import BUCKET_VALUATION_KEY, BUCKETS, DEFAULT_PLAN, clean_plan, plan_total
 from backend.app.analysis.sip_advisor import valuation_effect
 from backend.app.database.connection import get_database
 from backend.app.database.repositories import BotStateRepository
@@ -23,6 +24,7 @@ FLEX_CHOICES = (0, 25, 50, 75)
 GOLD_CHOICES = (5, 10, 15, 20)
 ACTION_ICON = {"increase": "🟢", "decrease": "🟠", "keep": "⚪"}
 HOME = [InlineKeyboardButton("🏠 Home", callback_data="nav:home")]
+BUCKET_BY_VALUATION = {v: k for k, v in BUCKET_VALUATION_KEY.items()}
 
 
 def display_name(name: str, limit: int = 40) -> str:
@@ -116,6 +118,7 @@ def advice_keyboard(data: Dict[str, Any]) -> InlineKeyboardMarkup:
         if it["current"] != it["base"] and it["status"] == "ACTIVE":
             row.append(InlineKeyboardButton(f"📌 {inr(it['current'])} is my normal", callback_data=f"adv:base:{it['sip_id']}"))
         rows.append(row)
+    rows.append([InlineKeyboardButton("📋 My monthly plan", callback_data="plan:open")])
     rows.append([
         InlineKeyboardButton("⚙️ Limits", callback_data="adv:settings"),
         InlineKeyboardButton("🔄 Refresh", callback_data="adv:open"),
@@ -141,6 +144,174 @@ async def cmd_advisor(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await wait.edit_text("Couldn't build the advice right now (a data source is unavailable). Try again in a bit.")
         return
     await wait.edit_text(text, reply_markup=kb, parse_mode="Markdown")
+
+
+# ----------------------------------------------------------------------------- monthly plan
+
+
+def _plan_lines(plan: Dict[str, float]) -> List[str]:
+    return [f"• {label}: {inr(plan[key])}" for key, label in BUCKETS.items() if plan.get(key, 0) > 0]
+
+
+def plan_intro_view() -> tuple:
+    """Shown the first time: set your own plan or just use the default."""
+    text = (
+        "📋 *Monthly plan*\n"
+        "Tell me how much you want to put away each month and where (large cap, flexi cap, smallcap, debt, gold). "
+        "Each month I'll suggest small tilts based on how cheap or dear the market is, but your *total stays fixed*: "
+        "the debt part absorbs any change.\n\n"
+        f"*Default plan ({inr(plan_total(DEFAULT_PLAN))} a month)*\n" + "\n".join(_plan_lines(DEFAULT_PLAN)) +
+        "\n\n_You can edit any amount later._"
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✏️ Enter my own amounts", callback_data="plan:enter")],
+        [InlineKeyboardButton("⏭ Use the default plan", callback_data="plan:default")],
+        HOME,
+    ])
+    return text, kb
+
+
+def plan_menu_view(plan: Dict[str, float], note: str = "") -> tuple:
+    plan = clean_plan(plan)
+    text = (note + "\n\n" if note else "") + f"📋 *Your plan: {inr(plan_total(plan))} a month*\n" + "\n".join(
+        f"• {label}: {inr(plan[key])}" for key, label in BUCKETS.items()
+    ) + "\n\n_Tap a part to change it. The total is just the sum of the parts._"
+    rows = [
+        [InlineKeyboardButton(f"✏️ {label} {inr(plan[key])}", callback_data=f"plan:edit:{key}")]
+        for key, label in BUCKETS.items()
+    ]
+    rows += [
+        [InlineKeyboardButton("🔁 Re-enter all", callback_data="plan:enter"),
+         InlineKeyboardButton("↩️ Reset to default", callback_data="plan:default")],
+        [InlineKeyboardButton("📊 This month's split", callback_data="plan:open")],
+        HOME,
+    ]
+    return text, InlineKeyboardMarkup(rows)
+
+
+def format_plan(data: Dict[str, Any]) -> str:
+    total = data["total"]
+    lines = [f"📋 *This month's plan: {inr(total)}* (fixed)",
+             "_Small tilts around your plan based on the market. The total never changes: debt absorbs the difference._"]
+    flex = data["flex_pct"]
+    if not flex:
+        lines.append("_Tilts are switched off (⚙️ Limits in the advisor), so this is just your plan._")
+    snaps = data["valuation"]
+    shown = {b["key"] for b in data["buckets"]}
+    keys = [k for k in ("nifty50", "nifty500", "midcap150", "smallcap250")
+            if snaps.get(k) and BUCKET_BY_VALUATION[k] in shown]
+    if keys:
+        lines += ["", "*Is the market cheap or dear?*"]
+        for k in keys:
+            s = snaps[k]
+            if s["percentile"] is None:
+                lines.append(f"• {s['label']}: P/E {s['pe']:.1f} (history still building)")
+                continue
+            _, label = valuation_effect(s["percentile"])
+            lines.append(f"• {s['label']}: P/E {s['pe']:.1f}, {label} ({ordinal(s['percentile'])} percentile)")
+    lines += ["", "*Your split*"]
+    for b in data["buckets"]:
+        diff = b["suggested"] - b["plan"]
+        icon = "🟢" if diff > 0 else "🟠" if diff < 0 else "⚪"
+        if diff == 0:
+            lines.append(f"{icon} *{esc(b['label'])}*: keep {inr(b['plan'])}")
+        else:
+            lines.append(f"{icon} *{esc(b['label'])}*: {inr(b['plan'])} → *{inr(b['suggested'])}* ({diff / b['plan'] * 100:+.0f}%)")
+        for sig in b["signals"]:
+            lines.append(f"   • {esc(sig['text'])}")
+        if b["key"] == "debt" and diff != 0:
+            lines.append(f"   • takes the difference so your total stays {inr(total)}")
+        wanted = b.get("wanted")
+        if wanted is not None and abs(wanted - b["suggested"]) >= 1 and b["key"] != "debt":
+            lines.append("   • held back a little: the rest of the plan couldn't fund the full tilt")
+        if data["running_total"] > 0:
+            lines.append(f"   _You run {inr(b['running'])} a month in SIPs here._")
+    if data["running_total"] > 0:
+        lines += ["", f"_Your active SIPs add up to {inr(data['running_total'])} a month; your plan is {inr(total)}._"]
+    elif not data.get("has_holdings"):
+        lines += ["", "_No SIPs or holdings found yet: /zsync imports them from Zerodha, or use /addsip._"]
+    lines += ["", "_A tilt, not a prediction: markets can stay cheap or dear for years. You know your budget and instincts, "
+                  "so adjust freely. Tracking aid, not financial advice._"]
+    return "\n".join(lines)
+
+
+def plan_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("✏️ Edit plan", callback_data="plan:menu"),
+         InlineKeyboardButton("🔄 Refresh", callback_data="plan:open")],
+        [InlineKeyboardButton("🧭 Per-SIP advice", callback_data="adv:open")],
+        HOME,
+    ])
+
+
+async def _plan_view(chat_id: int) -> tuple:
+    data = await AdvisorService(get_database()).advise_plan(chat_id)
+    if data["plan"] is None:
+        return plan_intro_view()
+    return format_plan(data), plan_keyboard()
+
+
+async def save_plan(chat_id: int, plan: Dict[str, float]) -> Dict[str, float]:
+    repo = BotStateRepository(get_database())
+    s = await repo.get_or_create(chat_id)
+    s.plan = clean_plan(plan)
+    await repo.upsert(s)
+    return s.plan
+
+
+async def cmd_plan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update):
+        return
+    msg = update.effective_message
+    wait = await msg.reply_text("⏳ Reading the market…")
+    try:
+        text, kb = await _plan_view(update.effective_chat.id)
+    except Exception as exc:
+        logger.warning("Plan failed: %s", exc, exc_info=True)
+        await wait.edit_text("Couldn't build the plan right now (a data source is unavailable). Try again in a bit.")
+        return
+    await wait.edit_text(text, reply_markup=kb, parse_mode="Markdown")
+
+
+async def handle_plan_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """plan:open | plan:menu | plan:default | plan:defaultyes (plan:enter and plan:edit:<bucket> open the wizard)."""
+    if not _is_authorized(update):
+        return
+    query = update.callback_query
+    await query.answer()
+    action = (query.data or "").split(":", 1)[1]
+    chat_id = update.effective_chat.id
+    repo = BotStateRepository(get_database())
+
+    if action == "open":
+        await _edit(query, "⏳ Reading the market…")
+        try:
+            text, kb = await _plan_view(chat_id)
+        except Exception as exc:
+            logger.warning("Plan failed: %s", exc, exc_info=True)
+            await _edit(query, "Couldn't build the plan right now (a data source is unavailable). Try again in a bit.",
+                        reply_markup=InlineKeyboardMarkup([HOME]))
+            return
+        await _edit(query, text, reply_markup=kb, parse_mode="Markdown")
+    elif action == "menu":
+        s = await repo.get_or_create(chat_id)
+        text, kb = plan_menu_view(s.plan or DEFAULT_PLAN)
+        await _edit(query, text, reply_markup=kb, parse_mode="Markdown")
+    elif action == "default":
+        s = await repo.get_or_create(chat_id)
+        if s.plan:  # don't silently overwrite a plan the user typed in
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton("Yes, reset to default", callback_data="plan:defaultyes")],
+                                       [InlineKeyboardButton("No, keep mine", callback_data="plan:menu")]])
+            await _edit(query, f"Replace your plan ({inr(plan_total(clean_plan(s.plan)))} a month) with the default "
+                               f"({inr(plan_total(DEFAULT_PLAN))})?", reply_markup=kb)
+            return
+        plan = await save_plan(chat_id, DEFAULT_PLAN)
+        text, kb = plan_menu_view(plan, "✅ Using the default plan. Change any amount you like.")
+        await _edit(query, text, reply_markup=kb, parse_mode="Markdown")
+    elif action == "defaultyes":
+        plan = await save_plan(chat_id, DEFAULT_PLAN)
+        text, kb = plan_menu_view(plan, "✅ Reset to the default plan.")
+        await _edit(query, text, reply_markup=kb, parse_mode="Markdown")
 
 
 async def _advisor_settings_view(chat_id: int) -> tuple:

@@ -20,6 +20,7 @@ from backend.app.database.repositories import BotStateRepository  # noqa: E402
 async def seed_advisor_world(monkeypatch):
     """A flexi-cap SIP, a cheap market (P/E near the bottom of its history) and an index near its high."""
     from backend.app.models.schemas import SipFrequency, TransactionType
+    from backend.app.services.advisor_service import AdvisorService
     from backend.app.services.instrument_resolver import InstrumentResolver
     from backend.app.services.portfolio_service import PortfolioService
     from backend.app.services.valuation_service import ValuationService
@@ -39,6 +40,11 @@ async def seed_advisor_world(monkeypatch):
         pe = 21.0 if i == 59 else 20 + (i % 11)
         await val._store(d, {k: {"pe": pe, "pb": 3, "dy": 1, "close": 1} for k in keys})
     await val._store(date.today(), {k: {"pe": 21.0, "pb": 3, "dy": 1, "close": 1} for k in keys})
+
+    async def off_the_high(self, symbol):  # 8% below its high: no near-the-high brake, no dip bonus
+        return 8.0
+
+    monkeypatch.setattr(AdvisorService, "drawdown_pct", off_the_high)
 
     inst = await InstrumentResolver(db_manager.db).ensure_fund("119551")
     svc = PortfolioService(db_manager.db)
@@ -208,4 +214,138 @@ async def test_home_and_more_menus_expose_phase3(monkeypatch):
         assert b in buttons(r)
     r = await s.say("/help")
     assert "/advisor" in texts(r) and "/find" in texts(r) and "/ideas" in texts(r)
+    await s.close()
+
+
+# ----------------------------------------------------------------------------- monthly plan
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("webhook", [False, True], ids=["polling", "webhook"])
+async def test_plan_onboarding_skip_edit_and_enter_all(monkeypatch, webhook):
+    await seed_advisor_world(monkeypatch)
+    repo = BotStateRepository(db_manager.db)
+    s = BotSession(webhook_mode=webhook)
+
+    # first time: offered "enter my own" or "use the default"
+    r = await s.say("/plan")
+    assert "plan:enter" in buttons(r) and "plan:default" in buttons(r) and "Default plan (₹25,000" in texts(r)
+    assert (await repo.get_or_create(4242)).plan is None
+
+    # skip -> default plan saved, with an editor for every part
+    r = await s.press("plan:default")
+    assert "Using the default plan" in texts(r) and "₹25,000 a month" in texts(r)
+    assert all(f"plan:edit:{k}" in buttons(r) for k in ("large", "flexi", "mid", "small", "debt", "gold"))
+    assert (await repo.get_or_create(4242)).plan["large"] == 10500.0
+
+    # this month's split: fixed total, debt absorbs, market lines shown
+    r = await s.press("plan:open")
+    t = texts(r)
+    assert "This month's plan: ₹25,000* (fixed)" in t and "Nifty 50 / large cap" in t and "Nifty 500: P/E 21.0" in t
+    assert "takes the difference so your total stays ₹25,000" in t and "plan:menu" in buttons(r)
+
+    # edit one part: bad input is re-asked, good input is saved, others untouched
+    r = await s.press("plan:edit:gold")
+    assert "Gold" in texts(r) and "now ₹2,500" in texts(r) and "wiz_plan:keep" in buttons(r)
+    r = await s.say("lots")
+    assert "rupee amount" in texts(r)
+    r = await s.say("3k")
+    assert "Plan saved" in texts(r) and "Gold: ₹3,000" in texts(r)
+    plan = (await repo.get_or_create(4242)).plan
+    assert plan["gold"] == 3000.0 and plan["large"] == 10500.0
+
+    # re-enter all: keep some, type others
+    r = await s.press("plan:enter")
+    assert "1 of 6" in texts(r) and "Nifty 50 / large cap" in texts(r)
+    await s.press("wiz_plan:keep")            # large stays 10,500
+    await s.say("6000")                       # flexi
+    await s.say("2000")                       # mid
+    await s.say("0")                          # small
+    await s.say("4k")                         # debt
+    r = await s.press("wiz_plan:keep")        # gold stays 3,000
+    assert "Plan saved" in texts(r) and "₹25,500 a month" in texts(r)
+    plan = (await repo.get_or_create(4242)).plan
+    assert plan == {"large": 10500.0, "flexi": 6000.0, "mid": 2000.0, "small": 0.0, "debt": 4000.0, "gold": 3000.0}
+
+    # resetting a plan the user typed in asks first
+    r = await s.press("plan:default")
+    assert "Replace your plan" in texts(r) and "plan:defaultyes" in buttons(r)
+    assert (await repo.get_or_create(4242)).plan["flexi"] == 6000.0
+    r = await s.press("plan:defaultyes")
+    assert (await repo.get_or_create(4242)).plan["flexi"] == 5500.0
+    await s.close()
+
+
+@pytest.mark.asyncio
+async def test_plan_cancel_midway_keeps_the_old_plan_and_advisor_links_to_plan(monkeypatch):
+    await seed_advisor_world(monkeypatch)
+    repo = BotStateRepository(db_manager.db)
+    s = BotSession()
+    await s.press("plan:default")
+    await s.press("plan:enter")
+    await s.say("99999")
+    r = await s.say("/cancel")
+    assert "Cancelled" in texts(r)
+    assert (await repo.get_or_create(4242)).plan["large"] == 10500.0  # nothing half-saved
+    r = await s.say("/advisor")
+    assert "plan:open" in buttons(r)
+    r = await s.press("menu:more")
+    assert "plan:open" in buttons(r)
+    await s.close()
+
+
+@pytest.mark.asyncio
+async def test_advisor_holds_back_when_the_index_is_at_its_high_and_gold_waits_for_a_high_price(monkeypatch):
+    from backend.app.services.advisor_service import AdvisorService
+
+    inst, sip, svc = await seed_advisor_world(monkeypatch)
+
+    async def at_the_high(self, symbol):
+        return 0.5
+
+    monkeypatch.setattr(AdvisorService, "drawdown_pct", at_the_high)
+    s = BotSession()
+    r = await s.say("/advisor")
+    t = texts(r)
+    assert "Keep ₹5,000" in t and "at its 52-week high" in t and "holding back one step" in t
+
+    # the plan applies the same brake: cheap P/E but at its high -> large cap and flexi stay as planned
+    await s.press("plan:default")
+    r = await s.press("plan:open")
+    t = texts(r)
+    assert "Nifty 50 / large cap*: keep ₹10,500" in t and "Flexi cap*: keep ₹5,500" in t
+    await s.close()
+
+
+@pytest.mark.asyncio
+async def test_plan_gold_is_not_trimmed_when_price_is_not_high_and_buys_near_the_low(monkeypatch):
+    import re
+
+    from backend.app.services.advisor_service import AdvisorService
+
+    await seed_advisor_world(monkeypatch)
+
+    async def mostly_gold(self):  # you hold 60% gold, against a 10% target in the default plan
+        values = {"equity": 40.0, "gold": 60.0, "other": 0.0}
+        return values, values
+
+    async def mid_range(self, symbol):
+        return 0.5
+
+    async def near_the_low(self, symbol):
+        return 0.05
+
+    monkeypatch.setattr(AdvisorService, "portfolio_mix", mostly_gold)
+    s = BotSession()
+    await s.press("plan:default")
+
+    monkeypatch.setattr(AdvisorService, "range_position", mid_range)
+    t = texts(await s.press("plan:open"))
+    assert "Gold*: keep ₹2,500" in t and "price isn't high" in t  # overweight, but no selling at a mid-range price
+
+    monkeypatch.setattr(AdvisorService, "range_position", near_the_low)
+    t = texts(await s.press("plan:open"))
+    assert "near the bottom of its 52-week" in t and "pausing the trim" in t
+    m = re.search(r"Gold\*: ₹2,500 → \*₹([\d,]+)\*", t)
+    assert m and int(m.group(1).replace(",", "")) > 2500  # leans towards buying
     await s.close()

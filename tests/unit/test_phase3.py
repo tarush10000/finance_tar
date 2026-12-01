@@ -144,7 +144,7 @@ def test_small_changes_are_ignored():
     a = advise_equity(5000, 5000, snap(55), drawdown_pct=3)  # fairly valued, near high
     assert a["action"] == "keep" and a["suggested"] == 5000 and a["multiplier"] == 1.0
     # already close to the suggestion: a 5% gap is noise
-    assert advise_equity(5000, 6000, snap(20), 0)["action"] == "keep"  # suggests 6250, you're at 6000: +4%
+    assert advise_equity(5000, 6000, snap(20), 5)["action"] == "keep"  # suggests 6250, you're at 6000: +4%
 
 
 def test_suggestions_never_compound_on_the_previous_suggestion():
@@ -171,12 +171,45 @@ def test_flex_zero_turns_suggestions_off():
     assert advise_equity(5000, 5000, snap(5), 25, flex=0.0)["suggested"] == 5000
 
 
-def test_gold_follows_allocation_gap():
-    below = advise_gold(2000, 2000, gold_weight_pct=2, target_pct=10, below_200dma=True)
-    assert below["action"] == "increase" and below["suggested"] == 3000 and "below its 200-day" in below["signals"][1]["text"]
-    assert advise_gold(2000, 2000, 9, 10)["action"] == "keep"  # within 3 points of target
-    above = advise_gold(2000, 2000, 20, 10)
-    assert above["action"] == "decrease" and above["suggested"] == 1000
+def test_cheap_but_at_its_high_holds_back_one_step_and_never_turns_into_a_sell():
+    a = advise_equity(5000, 5000, snap(20), drawdown_pct=0.5)  # cheap P/E (+0.25), but the index is at its high
+    assert a["action"] == "keep" and a["multiplier"] == 1.0
+    assert any("at its 52-week high" in sig["text"] and sig["effect"] == -0.25 for sig in a["signals"])
+    deep = advise_equity(5000, 5000, snap(5), drawdown_pct=0.5)  # very cheap (+0.5): still a smaller increase
+    assert deep["multiplier"] == 1.25 and deep["suggested"] == 6250
+    fair = advise_equity(5000, 5000, snap(50), drawdown_pct=0.5)  # fairly valued: nothing to hold back
+    assert fair["multiplier"] == 1.0 and not any(sig["name"] == "At its high" for sig in fair["signals"])
+    pricey = advise_equity(10000, 10000, snap(97), drawdown_pct=0.0)  # expensive and at its high: trim as usual
+    assert pricey["multiplier"] == 0.5 and pricey["action"] == "decrease"
+    off_high = advise_equity(5000, 5000, snap(20), drawdown_pct=3.5)  # 3.5% below its high: no brake
+    assert off_high["multiplier"] == 1.25
+
+
+def test_gold_follows_allocation_gap_and_only_adds_when_price_allows():
+    below = advise_gold(2000, 2000, gold_weight_pct=2, target_pct=10, below_200dma=True, range_pos=0.5)
+    assert below["action"] == "increase" and below["suggested"] == 3000 and "below its 200-day" in below["signals"][-1]["text"]
+    assert advise_gold(2000, 2000, 9, 10, range_pos=0.5)["action"] == "keep"  # within 3 points of target
+
+
+def test_gold_is_only_trimmed_when_its_price_is_high():
+    high = advise_gold(2000, 2000, 20, 10, range_pos=0.9)  # overweight and near its 52-week high: trim
+    assert high["action"] == "decrease" and high["suggested"] == 1000 and "fair time to trim" in high["signals"][-1]["text"]
+    mid = advise_gold(2000, 2000, 20, 10, range_pos=0.5)  # overweight but price is mid-range: hold
+    assert mid["action"] == "keep" and "won't suggest selling" in mid["signals"][-1]["text"]
+    unknown = advise_gold(2000, 2000, 20, 10, range_pos=None)  # can't see the price: hold, say so
+    assert unknown["action"] == "keep" and "couldn't read" in unknown["signals"][-1]["text"]
+
+
+def test_gold_near_its_52_week_low_leans_towards_buying_even_when_overweight():
+    low = advise_gold(2000, 2000, 60, 10, range_pos=0.05)  # 60% vs 10% target, but price is at the bottom
+    assert low["action"] == "increase" and low["suggested"] == 2500
+    assert "bottom of its 52-week" in low["signals"][-1]["text"] and "pausing the trim" in low["signals"][-1]["text"]
+    on_target = advise_gold(2000, 2000, 10, 10, range_pos=0.05)  # on target: still a small buy near the lows
+    assert on_target["action"] == "increase" and on_target["suggested"] == 2500
+    capped = advise_gold(2000, 2000, 60, 10, flex=0.1, range_pos=0.05)  # the user's limit still wins
+    assert capped["suggested"] == 2000
+    added_less = advise_gold(2000, 2000, 2, 10, range_pos=0.95)  # underweight but at its high: one step less
+    assert added_less["multiplier"] == 1.25 and "step less" in added_less["signals"][-1]["text"]
 
 
 def test_asset_mix_and_gold_note():

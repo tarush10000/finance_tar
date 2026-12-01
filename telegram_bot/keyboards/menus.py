@@ -32,10 +32,13 @@ def more_menu_keyboard() -> InlineKeyboardMarkup:
         [
             [
                 InlineKeyboardButton("🧭 SIP advisor", callback_data="adv:open"),
-                InlineKeyboardButton("🔎 Find a fund", callback_data="find:menu"),
+                InlineKeyboardButton("📋 Monthly plan", callback_data="plan:open"),
             ],
             [
+                InlineKeyboardButton("🔎 Find a fund", callback_data="find:menu"),
                 InlineKeyboardButton("💡 Stock ideas", callback_data="idea:menu"),
+            ],
+            [
                 InlineKeyboardButton("➕ Add investment", callback_data="menu:add"),
             ],
             [

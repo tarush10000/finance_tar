@@ -14,6 +14,14 @@ from backend.app.analysis.sip_advisor import (
     asset_mix,
     mix_note,
 )
+from backend.app.analysis.plan import (
+    BUCKET_VALUATION_KEY,
+    BUCKETS,
+    VALUATION_KEY_BUCKET,
+    clean_plan,
+    plan_total,
+    rebalance,
+)
 from backend.app.data_sources.yahoo_provider import YahooFinanceProvider
 from backend.app.database.repositories import BotStateRepository, InstrumentRepository
 from backend.app.models.schemas import Instrument, InstrumentType, SipSchedule, SipStatus
@@ -101,6 +109,13 @@ class AdvisorService:
             return None
         return max(0.0, (max(closes) - closes[-1]) / max(closes) * 100.0)
 
+    async def range_position(self, symbol: str) -> Optional[float]:
+        """Where the price sits in its 52-week range: 0 = at the low, 1 = at the high."""
+        closes = (await self._closes(symbol))[-252:]
+        if len(closes) < 30 or max(closes) == min(closes):
+            return None
+        return (closes[-1] - min(closes)) / (max(closes) - min(closes))
+
     async def below_200dma(self, symbol: str) -> Optional[bool]:
         closes = await self._closes(symbol)
         if len(closes) < 200:
@@ -165,7 +180,7 @@ class AdvisorService:
                 advice = advise_unadjusted("suggestions are switched off in settings", current)
             elif cls == "gold":
                 advice = advise_gold(base, current, weights["gold"], settings.gold_target_pct,
-                                     await self.below_200dma(GOLD_PROXY), flex)
+                                     await self.below_200dma(GOLD_PROXY), flex, await self.range_position(GOLD_PROXY))
             elif cls == "equity":
                 key = valuation_key_for(inst.category, inst.company_name)
                 valuation = snaps.get(key)
@@ -186,6 +201,75 @@ class AdvisorService:
             "mix_note": mix_note(weights, settings.gold_target_pct) if sum(values.values()) > 0 else None,
             "sips": items,
         }
+
+    # -- the monthly plan ------------------------------------------------
+    async def sips_by_bucket(self) -> Dict[str, float]:
+        """₹ per month you currently run as active SIPs, grouped into plan buckets."""
+        out: Dict[str, float] = {k: 0.0 for k in BUCKETS}
+        for sip in await self.portfolio.sips.list_all():
+            if sip.status != SipStatus.ACTIVE:
+                continue
+            inst = await self.instruments.get_by_id(sip.instrument_id)
+            if not inst:
+                continue
+            cls = asset_class(inst)
+            if cls == "gold":
+                bucket = "gold"
+            elif cls == "other":
+                bucket = "debt"
+            else:
+                bucket = VALUATION_KEY_BUCKET[valuation_key_for(inst.category, inst.company_name)]
+            out[bucket] += float(sip.amount)
+        return out
+
+    async def advise_plan(self, chat_id: int) -> Dict[str, Any]:
+        """This month's split of your fixed monthly plan. `plan` is None if the user hasn't set one up yet."""
+        settings = await BotStateRepository(self.db).get_or_create(chat_id)
+        if not settings.plan:
+            return {"plan": None}
+        plan = clean_plan(settings.plan)
+        total = plan_total(plan)
+        flex = max(0, settings.sip_flex_pct) / 100.0
+        snaps = await self.prepare_valuation()
+        values, weights = await self.portfolio_mix()
+        has_holdings = sum(values.values()) > 0
+
+        advice: Dict[str, Dict[str, Any]] = {}
+        desired: Dict[str, float] = {}
+        for key, base in plan.items():
+            if base <= 0 or key == "debt":
+                continue
+            if flex == 0:
+                adv = advise_unadjusted("suggestions are switched off in settings", base)
+            elif key == "gold":
+                if not has_holdings:
+                    adv = advise_unadjusted("add your holdings (or /zsync) so I can compare gold with your target", base)
+                else:
+                    target = plan["gold"] / total * 100.0 if total else settings.gold_target_pct
+                    adv = advise_gold(base, base, weights["gold"], target, await self.below_200dma(GOLD_PROXY), flex,
+                                      await self.range_position(GOLD_PROXY))
+            else:
+                vkey = BUCKET_VALUATION_KEY[key]
+                adv = advise_equity(base, base, snaps.get(vkey), await self.drawdown_pct(PROXY[vkey]), flex)
+            advice[key] = adv
+            desired[key] = adv["suggested"]
+
+        final = rebalance(plan, desired, flex)
+        mine = await self.sips_by_bucket()
+        buckets = []
+        for key, label in BUCKETS.items():
+            if plan[key] <= 0:
+                continue
+            adv = advice.get(key)
+            buckets.append({
+                "key": key, "label": label, "plan": plan[key], "suggested": final[key],
+                "wanted": desired.get(key), "signals": adv["signals"] if adv else [],
+                "running": mine.get(key, 0.0),
+                "valuation_label": (snaps.get(BUCKET_VALUATION_KEY.get(key, "")) or {}).get("label"),
+            })
+        return {"plan": plan, "total": total, "flex_pct": settings.sip_flex_pct, "buckets": buckets,
+                "valuation": snaps, "weights": weights, "has_holdings": has_holdings,
+                "running_total": sum(mine.values())}
 
     # -- monthly review --------------------------------------------------
     async def due_for_review(self, today: Optional[date] = None, window_days: int = 4) -> List[SipSchedule]:
