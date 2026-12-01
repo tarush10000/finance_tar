@@ -36,6 +36,7 @@ from telegram_bot.handlers.commands import (
     cmd_watchlist,
     handle_callback,
 )
+from telegram_bot.handlers.advisor import cmd_advisor, cmd_find, cmd_ideas, handle_phase3_callback
 from telegram_bot.handlers.zerodha import cmd_zerodha, cmd_zlogin, cmd_zsync
 from telegram_bot.notifications.dispatcher import deliver_pending_alerts
 from telegram_bot.persistence import MongoPersistence
@@ -67,6 +68,9 @@ async def post_init(application: Application) -> None:
         BotCommand("addalert", "Create an alert rule"),
         BotCommand("price", "Quick stock/fund quote & chart"),
         BotCommand("fund", "Is this mutual fund any good? Scorecard"),
+        BotCommand("advisor", "SIP advisor: should I raise or trim my SIPs?"),
+        BotCommand("find", "Find a good fund (ranked shortlists)"),
+        BotCommand("ideas", "Stock ideas worth researching"),
         BotCommand("zerodha", "Connect Zerodha (login steps)"),
         BotCommand("zsync", "Import Zerodha holdings, ETFs & funds"),
         BotCommand("compare", "Compare stocks or funds"),
@@ -139,10 +143,14 @@ def build_telegram_application(token: str, webhook_mode: bool = False) -> Applic
     app.add_handler(CommandHandler("price", cmd_price))
     app.add_handler(CommandHandler("compare", cmd_compare))
     app.add_handler(CommandHandler("fund", cmd_fund))
+    app.add_handler(CommandHandler("advisor", cmd_advisor))
+    app.add_handler(CommandHandler("find", cmd_find))
+    app.add_handler(CommandHandler("ideas", cmd_ideas))
     app.add_handler(CommandHandler("zerodha", cmd_zerodha))
     app.add_handler(CommandHandler("zlogin", cmd_zlogin))
     app.add_handler(CommandHandler("zsync", cmd_zsync))
     app.add_handler(CommandHandler("cancel", cmd_cancel_idle))
+    app.add_handler(CallbackQueryHandler(handle_phase3_callback, pattern=r"^(adv|find|idea):"))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_error_handler(error_handler)
     return app

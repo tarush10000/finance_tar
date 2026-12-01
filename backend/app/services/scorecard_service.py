@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from datetime import datetime, timedelta
 from typing import Any, Dict, Optional
 
 from backend.app.analysis.fund_scorecard import DIVIDEND_YIELD_PCT, benchmark_for, build_scorecard
@@ -46,7 +47,22 @@ class ScorecardService:
         h = await HoldingRepository(self.db).get_by_instrument(inst.id)
         return float(h.total_units) * nav if h and float(h.total_units) > 0 else None
 
+    async def cached(self, instrument_id: str, max_age_days: int = 14) -> Optional[Dict[str, Any]]:
+        """A recently built scorecard, if any (used by the advisor so it never waits on the network)."""
+        doc = await self.db["scorecard_cache"].find_one({"_id": instrument_id})
+        if doc and doc.get("at") and doc["at"] > datetime.utcnow() - timedelta(days=max_age_days):
+            return doc.get("card")
+        return None
+
     async def scorecard(self, inst: Instrument) -> Dict[str, Any]:
+        card = await self._build(inst)
+        if card.get("verdict") and card.get("instrument_id"):
+            await self.db["scorecard_cache"].update_one(
+                {"_id": inst.id}, {"$set": {"_id": inst.id, "at": datetime.utcnow(), "card": card}}, upsert=True
+            )
+        return card
+
+    async def _build(self, inst: Instrument) -> Dict[str, Any]:
         if inst.type != InstrumentType.MUTUAL_FUND:
             raise ValueError("Scorecards are for mutual funds")
         end = today_ist().isoformat()

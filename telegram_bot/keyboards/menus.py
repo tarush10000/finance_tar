@@ -31,22 +31,26 @@ def more_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [
+                InlineKeyboardButton("🧭 SIP advisor", callback_data="adv:open"),
+                InlineKeyboardButton("🔎 Find a fund", callback_data="find:menu"),
+            ],
+            [
+                InlineKeyboardButton("💡 Stock ideas", callback_data="idea:menu"),
                 InlineKeyboardButton("➕ Add investment", callback_data="menu:add"),
+            ],
+            [
                 InlineKeyboardButton("🏦 Mutual funds", callback_data="nav:funds:0"),
-            ],
-            [
                 InlineKeyboardButton("📈 Stocks & ETFs", callback_data="nav:stocks:0"),
+            ],
+            [
                 InlineKeyboardButton("🔔 My alerts", callback_data="nav:alerts"),
-            ],
-            [
                 InlineKeyboardButton("📄 Reports", callback_data="nav:reports"),
-                InlineKeyboardButton("📚 Learn", callback_data="learn:menu"),
             ],
             [
+                InlineKeyboardButton("📚 Learn", callback_data="learn:menu"),
                 InlineKeyboardButton("⚙️ Settings", callback_data="nav:settings"),
-                InlineKeyboardButton("❓ Help", callback_data="nav:help"),
             ],
-            [InlineKeyboardButton("🏠 Home", callback_data="nav:home")],
+            [InlineKeyboardButton("❓ Help", callback_data="nav:help"), InlineKeyboardButton("🏠 Home", callback_data="nav:home")],
         ]
     )
 

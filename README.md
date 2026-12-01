@@ -59,6 +59,20 @@ docker compose up --build -d
 
 The headline (Strong / Good / Average / Weak) is based on the *performance* checks; a fund that trails its benchmark is capped at Average, and a card never says "Strong" if performance couldn't be judged. Benchmarks are NSE index ETFs from Yahoo (Nifty 50, Next 50, Midcap 100, Smallcap 250). Expense ratios come from AMFI's public TER data, downloaded one fund house at a time and cached in MongoDB for ~3 weeks. If a fund's name can't be matched exactly, the expense ratio is shown as "not found" rather than guessed. A screening aid, not advice.
 
+## SIP advisor (`/advisor`)
+Suggests, for each SIP, whether this month's amount should be a bit higher or lower than your **normal** amount. It never suggests stopping a SIP, moves in small steps, and ignores changes under 10%.
+- **Normal amount.** The first time the advisor sees a SIP, its current amount becomes the normal one. Every suggestion is `normal × multiplier`, so advice never compounds. If you decide a new amount is your normal, tap *📌 … is my normal*.
+- **Limits.** ⚙️ Limits sets how far it may move from normal: off, ±25%, ±50% (default) or ±75%.
+- **Equity SIPs** use two signals: *valuation* (the P/E of the index that fund lives in, ranked against its own history: Nifty 50, Nifty 500, Midcap 150 or Smallcap 250) and *how far that index is below its 52-week high*. Cheap and fallen means a higher amount; expensive means lower. P/E history comes from NSE's daily indices file (monthly samples since 2016, stored in MongoDB) so percentiles need no manual data entry. Caveat: about 8-10 years of history, and 2020's earnings collapse distorts trailing P/E.
+- **Gold SIPs** have no P/E, so the signal is drift from your gold target (default 10%, set in ⚙️ Limits).
+- **Debt, hybrid and overseas funds** are not adjusted.
+- A fund rated **Weak** by `/fund` is never topped up, however cheap the market looks.
+- A **monthly check-in** is sent 1-4 days before each instalment (once per instalment) by the nightly job.
+
+## Find a good fund (`/find`) and stock ideas (`/ideas`)
+- `/find` ranks funds per type from AMFI's official performance feed: size, 3/5/10-year returns vs the fund's *official benchmark total-return index*, and the information ratio (how steady the edge was). Active funds must beat their benchmark over 5 years to appear. Index funds and gold ETFs are ranked by the gap to the index (cost plus tracking error), and index results are limited to funds you can run a monthly SIP in. Each pick has a button that opens its full `/fund` scorecard.
+- `/ideas` screens the Nifty 100 on five fundamentals (return on equity, margin, profit growth, P/E, debt; debt is skipped for banks) and lists those passing at least four. It is a research list, not buy calls. Fundamentals are fetched from Yahoo in small chunks by the nightly job (or the *Analyse more* button), so the list fills in over a few nights.
+
 ## Automation (what runs when)
 | What | How | When |
 |---|---|---|
