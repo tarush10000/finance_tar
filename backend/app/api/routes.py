@@ -467,6 +467,27 @@ async def cron_nightly() -> Dict[str, Any]:
             steps[name] = "ok"
         except Exception as exc:  # one failing step must not block the summary
             steps[name] = f"error: {exc}"
+    # background upkeep for the advisor, screener and stock ideas (each step is optional and time-boxed)
+    try:
+        from backend.app.services.valuation_service import ValuationService
+
+        val = ValuationService(db)
+        await val.update_latest()
+        steps["valuation"] = "ok"
+    except Exception as exc:
+        steps["valuation"] = f"error: {exc}"
+    try:
+        from backend.app.services.advisor_service import AdvisorService
+
+        steps["scorecards_warmed"] = str(await AdvisorService(db).warm_scorecards(max_funds=2))
+    except Exception as exc:
+        steps["scorecards_warmed"] = f"error: {exc}"
+    try:
+        from backend.app.services.stock_ideas_service import StockIdeasService
+
+        steps["stock_ideas"] = str(await StockIdeasService(db).refresh_chunk(max_stocks=15, budget_seconds=20))
+    except Exception as exc:
+        steps["stock_ideas"] = f"error: {exc}"
     settings = get_settings()
     if settings.resolved_telegram_token:
         from telegram import Bot
@@ -474,6 +495,12 @@ async def cron_nightly() -> Dict[str, Any]:
 
         bot = Bot(token=settings.resolved_telegram_token)
         async with bot:
+            try:
+                from telegram_bot.handlers.advisor import send_sip_review
+
+                steps["sip_review_sent"] = str(await send_sip_review(bot, db))
+            except Exception as exc:
+                steps["sip_review_sent"] = f"error: {exc}"
             try:
                 await AlertEngine(db).evaluate_all_active()
                 await deliver_pending_alerts(bot, db)

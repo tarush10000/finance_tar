@@ -253,6 +253,7 @@ class SipSchedule(BaseModel):
     step_up_percent: float = 0.0
     status: SipStatus = SipStatus.ACTIVE
     source: str = "manual"  # "zerodha" for SIPs imported from Kite (values come from the fund holding)
+    base_amount: Optional[str] = None  # the amount YOU want as normal; the advisor tilts around this, never compounds
     completed_instalments: Optional[int] = None
     next_instalment: Optional[str] = None
     instalments: List[SipInstalment] = Field(default_factory=list)
@@ -355,6 +356,8 @@ class BotSettings(BaseModel):
     daily_summary_enabled: bool = True
     daily_summary_time: str = "19:30"
     default_chart_period: str = "6M"
+    sip_flex_pct: int = 50  # advisor may suggest SIP amounts within +/- this % of your base (0 turns suggestions off)
+    gold_target_pct: float = 10.0  # target share of your portfolio in gold
     updated_at: datetime = Field(default_factory=datetime.utcnow)
 
 

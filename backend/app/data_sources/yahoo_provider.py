@@ -168,6 +168,29 @@ class YahooFinanceProvider(MarketDataProvider):
             raise ProviderError(f"Yahoo history failed for {symbol}: {exc}") from exc
         return [(r["date"], r["close"]) for r in rows if r["close"] and r["close"] > 0 and start_date <= r["date"] <= end_date]
 
+    def _fundamentals_sync(self, symbol: str) -> Optional[Dict[str, Any]]:
+        info = yf.Ticker(symbol).info or {}
+        if not info.get("currentPrice") and not info.get("regularMarketPrice"):
+            return None
+        g = info.get
+        return {
+            "name": g("longName") or g("shortName"), "sector": g("sector"), "industry": g("industry"),
+            "roe": _num(g("returnOnEquity")), "debt_equity": _num(g("debtToEquity")),
+            "margin": _num(g("profitMargins")), "earnings_growth": _num(g("earningsGrowth")),
+            "revenue_growth": _num(g("revenueGrowth")), "pe": _num(g("trailingPE")), "forward_pe": _num(g("forwardPE")),
+            "market_cap": _num(g("marketCap")), "price": _num(g("currentPrice") or g("regularMarketPrice")),
+            "high_52w": _num(g("fiftyTwoWeekHigh")),
+        }
+
+    async def get_fundamentals(self, symbol: str) -> Optional[Dict[str, Any]]:
+        """Key fundamentals for one NSE symbol (Yahoo `info`), or None if Yahoo has nothing usable."""
+        await self.rate_limiter.acquire()
+        try:
+            return await asyncio.to_thread(self._fundamentals_sync, to_yahoo_symbol(symbol))
+        except Exception as exc:
+            logger.info("Yahoo fundamentals failed for %s: %s", symbol, exc)
+            return None
+
     # -- search / metadata -----------------------------------------------
     def _info_sync(self, symbol: str) -> Optional[Dict[str, Any]]:
         t = yf.Ticker(symbol)

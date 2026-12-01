@@ -183,6 +183,9 @@ HELP_TEXT = (
     "*Look things up*\n"
     "/price TCS — price of any stock or fund (try a name, e.g. /price parag parikh)\n"
     "/fund parag parikh — is this mutual fund any good? (cost, returns vs index, consistency, risk)\n"
+    "/advisor — should I raise or trim my SIPs? (market valuation, falls, gold target)\n"
+    "/find — ranked shortlists of good funds by type\n"
+    "/ideas — stock ideas worth researching\n"
     "/compare TCS INFY — which did better over 6 months\n"
     "/watchlist — things you're just watching\n"
     "/markets — is the market open? Nifty and Sensex\n\n"
@@ -319,7 +322,7 @@ async def _sips_view() -> Tuple[str, Any]:
     if monthly:
         lines.append(f"_Active SIPs total about ₹{monthly:,.0f} a month._")
     lines.append("")
-    rows = []
+    rows = [[InlineKeyboardButton("🧭 Should I change my SIPs? (advisor)", callback_data="adv:open")]]
     for s in sips:
         summ = await svc.get_sip_summary(s)
         label = s.scheme_name[:18]

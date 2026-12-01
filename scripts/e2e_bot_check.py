@@ -143,6 +143,23 @@ async def main(webhook: bool) -> int:
     await s.press(rule.replace("disable", "delete")); r = await s.say("/alerts")
     check("alert delete", rule_id not in texts(r), texts(r))
 
+    # ---- phase 3: advisor, fund finder, stock ideas (real NSE valuation, AMFI performance, Yahoo fundamentals)
+    r = await s.say("/advisor"); t = texts(r)
+    check("/advisor market valuation", "Is the market cheap or dear" in t and "P/E" in t and "percentile" in t, t)
+    check("/advisor lists the SIP with a decision", "Your SIPs" in t and ("Keep" in t or "→" in t), t)
+    check("/advisor total + disclaimer", "not financial advice" in t, t)
+    r = await s.press("adv:settings"); check("advisor limits", "adv:flex:25" in buttons(r) and "adv:gold:10" in buttons(r), texts(r))
+    r = await s.press("adv:flex:25"); check("advisor limit saved", "±25%" in texts(r), texts(r))
+    r = await s.say("/find"); check("/find menu", "find:run:flexi" in buttons(r), texts(r))
+    r = await s.press("find:run:flexi"); t = texts(r)
+    check("/find ranks real flexi cap funds", "beat their benchmark over 5 years" in t and "5Y" in t and "find:chk:flexi:0" in buttons(r), t)
+    r = await s.press("find:chk:flexi:0"); check("/find -> scorecard for the top pick", "Cost" in texts(r) and "checks" in texts(r), texts(r))
+    r = await s.press("find:run:nifty50"); check("/find index funds", "Nifty 50 index funds" in texts(r) and "behind the index" in texts(r), texts(r))
+    r = await s.press("find:run:gold"); check("/find gold ETFs", "Gold ETFs" in texts(r) and "Exchange Traded" in texts(r) or "Gold" in texts(r), texts(r))
+    r = await s.say("/ideas"); check("/ideas starts empty", "idea:more" in buttons(r), texts(r))
+    r = await s.press("idea:more"); t = texts(r)
+    check("/ideas analyses real stocks", "Stock ideas" in t and ("checks)" in t or "Nothing to show yet" in t), t)
+
     # ---- settings / reports
     r = await s.say("/settings"); check("/settings", "SETTINGS" in texts(r), texts(r))
     r = await s.press("settings:toggle_notif"); check("settings toggle", "Notifications: `OFF`" in texts(r), texts(r))
