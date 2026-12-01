@@ -358,6 +358,7 @@ class BotSettings(BaseModel):
     default_chart_period: str = "6M"
     sip_flex_pct: int = 50  # advisor may suggest SIP amounts within +/- this % of your base (0 turns suggestions off)
     gold_target_pct: float = 10.0  # target share of your portfolio in gold
+    plan: Optional[Dict[str, float]] = None  # monthly plan: {bucket: rupees}; None until the user sets or skips it
     updated_at: datetime = Field(default_factory=datetime.utcnow)
 
 

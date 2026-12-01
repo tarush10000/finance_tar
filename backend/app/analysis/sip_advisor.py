@@ -6,7 +6,10 @@ Design goals, in order: never stop your habit, stay inside limits you chose, and
 * The multiplier is bounded by your flex setting (default +/-50%, i.e. 0.5x to 1.5x) and moves in 0.25 steps.
 * Equity SIPs use two signals: valuation (the index's P/E percentile against its own history) and how far the
   index has fallen from its 52-week high. Cheap and fallen => more; expensive => less.
-* Gold has no P/E, so its signal is drift from your allocation target.
+* When the index is right at its 52-week high, an increase is held back by one step (cheap earnings-wise, but you'd be
+  buying at the top of the price range). It never turns a buy into a sell.
+* Gold has no P/E, so its signal is drift from your allocation target, checked against its price: it is only trimmed
+  when its price is high in its 52-week range; near the bottom of the range it leans towards buying instead.
 * Debt/liquid and overseas funds are not adjusted.
 * Changes smaller than 10% are ignored (noise), and a fund rated "Weak" is never topped up, however cheap the market.
 
@@ -18,6 +21,9 @@ from typing import Any, Dict, List, Optional
 STEP = 0.25
 MIN_CHANGE_PCT = 10.0
 MIN_SIP_AMOUNT = 500.0
+NEAR_HIGH_PCT = 3.0   # index within this % of its 52-week high counts as "at its high"
+GOLD_LOW_RANGE = 0.20   # gold in the bottom fifth of its 52-week range
+GOLD_HIGH_RANGE = 0.80  # gold in the top fifth of its 52-week range
 
 # (upper percentile bound, effect on multiplier, label)
 VALUATION_BANDS = [
@@ -111,6 +117,11 @@ def advise_equity(
                         "text": f"the index is {drawdown_pct:.1f}% below its 52-week high ({d_label})"})
     if val is None:
         total *= 0.5  # only one weak signal: half-strength
+    if drawdown_pct is not None and drawdown_pct < NEAR_HIGH_PCT and total > 0:
+        brake = -min(STEP, total)  # hold back one step, but never turn a buy into a sell
+        total += brake
+        signals.append({"name": "At its high", "effect": brake,
+                        "text": "the index is at its 52-week high, so I'm holding back one step of the increase"})
 
     multiplier = round_step(max(-flex, min(flex, total)))
     note = ""
@@ -129,7 +140,9 @@ def advise_gold(
     target_pct: float,
     below_200dma: Optional[bool] = None,
     flex: float = 0.5,
+    range_pos: Optional[float] = None,
 ) -> Dict[str, Any]:
+    """range_pos: where gold's price sits in its 52-week range, 0 = at the low, 1 = at the high (None = unknown)."""
     gap = target_pct - gold_weight_pct
     if gap >= 8:
         total = 0.5
@@ -146,6 +159,32 @@ def advise_gold(
         "text": f"gold is {gold_weight_pct:.1f}% of your portfolio against a {target_pct:g}% target"
                 + (" (on target)" if total == 0 else " (below target)" if total > 0 else " (above target)"),
     }]
+
+    # price check: only sell when the price is high; when it is low, lean towards buying
+    if range_pos is None:
+        if total < 0:
+            total = 0.0
+            signals.append({"name": "Price", "effect": 0.0,
+                            "text": "I couldn't read gold's price range, so I won't suggest selling right now"})
+    elif range_pos <= GOLD_LOW_RANGE:
+        was_trim = total < 0
+        total = max(total, 0.0) + STEP
+        signals.append({"name": "Price", "effect": STEP,
+                        "text": "gold is near the bottom of its 52-week price range, so I lean towards buying"
+                                + (" (you're above your allocation target, so I'm only pausing the trim here)" if was_trim else "")})
+    elif range_pos < GOLD_HIGH_RANGE:
+        if total < 0:
+            total = 0.0
+            signals.append({"name": "Price", "effect": 0.0,
+                            "text": "gold is above your target but its price isn't high, so I won't suggest selling just to rebalance"})
+    else:
+        if total < 0:
+            signals.append({"name": "Price", "effect": 0.0, "text": "gold is near its 52-week high, a fair time to trim"})
+        elif total > 0:
+            total = max(0.0, total - STEP)
+            signals.append({"name": "Price", "effect": -STEP,
+                            "text": "gold is near its 52-week high, so I'm adding a step less"})
+
     if below_200dma is not None and total > 0:
         signals.append({"name": "Price", "effect": 0.0,
                         "text": "gold is below its 200-day average, a fair time to add" if below_200dma

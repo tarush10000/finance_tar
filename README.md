@@ -69,6 +69,16 @@ Suggests, for each SIP, whether this month's amount should be a bit higher or lo
 - A fund rated **Weak** by `/fund` is never topped up, however cheap the market looks.
 - A **monthly check-in** is sent 1-4 days before each instalment (once per instalment) by the nightly job.
 
+## Monthly plan (`/plan`)
+A fixed monthly budget split into parts: Nifty 50 / large cap, flexi cap, midcap, smallcap, debt and gold. The first time, enter your own amounts or skip to use the default (₹25,000: 10,500 / 5,500 / 0 / 1,500 / 5,000 / 2,500). Any part can be edited later, and resetting to the default asks first.
+- **The total never changes.** Each month the equity and gold parts are tilted by the same rules as `/advisor`; debt absorbs the difference (up to ±100% of itself at the default limit; with no debt part, the biggest part does). If debt can't absorb it all, the tilts are scaled back. Changes under 10% are ignored; amounts move in ₹100 steps.
+- Each part shows what you currently run in SIPs there, so you can see the gap to your plan.
+- Gold's target share is the gold part's share of your plan.
+
+## Price rules in the advisor
+- **At the high:** when an index is within 3% of its 52-week high, any increase is held back by one step (it never turns a buy into a sell).
+- **Gold is only trimmed when its price is high.** If you're above your gold target but gold is mid-range, nothing is sold. Near the bottom of its 52-week range, the advisor leans towards buying instead, and says it is only pausing the trim. If gold's price can't be read, it won't suggest selling.
+
 ## Find a good fund (`/find`) and stock ideas (`/ideas`)
 - `/find` ranks funds per type from AMFI's official performance feed: size, 3/5/10-year returns vs the fund's *official benchmark total-return index*, and the information ratio (how steady the edge was). Active funds must beat their benchmark over 5 years to appear. Index funds and gold ETFs are ranked by the gap to the index (cost plus tracking error), and index results are limited to funds you can run a monthly SIP in. Each pick has a button that opens its full `/fund` scorecard.
 - `/ideas` screens the Nifty 100 on five fundamentals (return on equity, margin, profit growth, P/E, debt; debt is skipped for banks) and lists those passing at least four. It is a research list, not buy calls. Fundamentals are fetched from Yahoo in small chunks by the nightly job (or the *Analyse more* button), so the list fills in over a few nights.

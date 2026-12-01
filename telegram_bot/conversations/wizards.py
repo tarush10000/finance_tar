@@ -15,9 +15,10 @@ from telegram.ext import (
     filters,
 )
 
+from backend.app.analysis.plan import BUCKETS, DEFAULT_PLAN, clean_plan, parse_amount, plan_total
 from backend.app.config import get_settings
 from backend.app.database.connection import get_database
-from backend.app.database.repositories import AlertRepository
+from backend.app.database.repositories import AlertRepository, BotStateRepository
 from backend.app.models.schemas import (
     AlertFrequency,
     AlertRepeatMode,
@@ -41,6 +42,9 @@ AL_INSTRUMENT, AL_CONDITION, AL_THRESHOLD, AL_FREQ, AL_REPEAT = range(10, 15)
 
 # SIP wizard states
 SIP_INSTRUMENT, SIP_AMOUNT, SIP_FREQ, SIP_DAY, SIP_CONFIRM = range(20, 25)
+
+# Monthly plan wizard state
+(PLAN_AMOUNT,) = range(30, 31)
 
 CANCEL_ROW = [InlineKeyboardButton("❌ Cancel", callback_data="wiz_cancel")]
 
@@ -684,6 +688,86 @@ async def add_sip_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 
 # ---------------------------------------------------------------------------
+# /plan  — monthly plan wizard (enter every amount, or edit just one)
+# ---------------------------------------------------------------------------
+
+async def _current_plan(chat_id: int) -> Dict[str, float]:
+    s = await BotStateRepository(get_database()).get_or_create(chat_id)
+    return clean_plan(s.plan or DEFAULT_PLAN)
+
+
+async def _plan_ask(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    wiz = _wiz(context)
+    key = wiz["queue"][0]
+    current = wiz["current"][key]
+    step = f"{len(BUCKETS) - len(wiz['queue']) + 1} of {len(BUCKETS)} · " if wiz["mode"] == "all" else ""
+    intro = ("📋 *Your monthly plan*" + chr(10) + "How much do you want to invest each month in each part? "
+             "Send an amount like `10500` or `10k` (`0` for none). Tap Keep to leave the amount as shown." + chr(10) * 2
+             if wiz["mode"] == "all" and len(wiz["queue"]) == len(BUCKETS) else "")
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton(f"✅ Keep ₹{current:,.0f}", callback_data="wiz_plan:keep")], CANCEL_ROW])
+    await _reply(update, f"{intro}*{step}{BUCKETS[key]}*: how much per month? (now ₹{current:,.0f})",
+                 reply_markup=kb, parse_mode="Markdown")
+    return PLAN_AMOUNT
+
+
+async def plan_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not await _authorized(update):
+        return ConversationHandler.END
+    query = update.callback_query
+    await query.answer()
+    action = query.data.split(":", 1)[1]  # "enter" or "edit:<bucket>"
+    current = await _current_plan(update.effective_chat.id)
+    if action == "enter":
+        context.user_data["wizard"] = {"mode": "all", "queue": list(BUCKETS), "current": current, "values": dict(current)}
+    else:
+        key = action.split(":", 1)[1]
+        if key not in BUCKETS:
+            await _reply(update, "That part of the plan doesn't exist. Open /plan again.")
+            return ConversationHandler.END
+        context.user_data["wizard"] = {"mode": "one", "queue": [key], "current": current, "values": dict(current)}
+    return await _plan_ask(update, context)
+
+
+async def _plan_record(update: Update, context: ContextTypes.DEFAULT_TYPE, amount: float) -> int:
+    wiz = _wiz(context)
+    if not wiz.get("queue"):
+        await _reply(update, "That plan session expired. Open /plan to start again.")
+        return ConversationHandler.END
+    wiz["values"][wiz["queue"].pop(0)] = amount
+    if wiz["queue"]:
+        return await _plan_ask(update, context)
+
+    from telegram_bot.handlers.advisor import plan_menu_view, save_plan
+
+    plan = await save_plan(update.effective_chat.id, wiz["values"])
+    context.user_data.pop("wizard", None)
+    if plan_total(plan) <= 0:
+        note = "⚠️ Saved, but every amount is 0. Edit at least one so I have something to work with."
+    else:
+        note = "✅ Plan saved."
+    text, kb = plan_menu_view(plan, note)
+    await _reply(update, text, reply_markup=kb, parse_mode="Markdown")
+    return ConversationHandler.END
+
+
+async def plan_amount(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    amount = parse_amount(update.message.text or "")
+    if amount is None:
+        await update.message.reply_text("I need a rupee amount like `10500`, `10k` or `0`. Try again:", parse_mode="Markdown")
+        return PLAN_AMOUNT
+    return await _plan_record(update, context, float(amount))
+
+
+async def plan_keep(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    await update.callback_query.answer()
+    wiz = _wiz(context)
+    if not wiz.get("queue"):
+        await _reply(update, "That plan session expired. Open /plan to start again.")
+        return ConversationHandler.END
+    return await _plan_record(update, context, float(wiz["current"][wiz["queue"][0]]))
+
+
+# ---------------------------------------------------------------------------
 # Wiring
 # ---------------------------------------------------------------------------
 
@@ -692,7 +776,7 @@ def _text() -> Any:
 
 
 def build_wizard_handlers(persistent: bool = False) -> list[ConversationHandler]:
-    """Build the three wizards. `persistent=True` requires an Application with persistence (webhook mode)."""
+    """Build the wizards. `persistent=True` requires an Application with persistence (webhook mode)."""
     fallbacks = [
         CommandHandler("cancel", cancel_wizard),
         CallbackQueryHandler(cancel_wizard, pattern="^wiz_cancel$"),
@@ -757,4 +841,15 @@ def build_wizard_handlers(persistent: bool = False) -> list[ConversationHandler]
         name="sip_wizard",
         **common,
     )
-    return [tx_conv, alert_conv, sip_conv]
+    plan_conv = ConversationHandler(
+        entry_points=[CallbackQueryHandler(plan_start, pattern=r"^plan:(enter|edit:[a-z]+)$")],
+        states={
+            PLAN_AMOUNT: [
+                CallbackQueryHandler(plan_keep, pattern="^wiz_plan:keep$"),
+                MessageHandler(_text(), plan_amount),
+            ],
+        },
+        name="plan_wizard",
+        **common,
+    )
+    return [tx_conv, alert_conv, sip_conv, plan_conv]
