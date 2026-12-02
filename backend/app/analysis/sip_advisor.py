@@ -35,6 +35,11 @@ VALUATION_BANDS = [
 ]
 
 
+def _ordinal(n: float) -> str:
+    n = int(round(n))
+    return f"{n}{'th' if 10 <= n % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
+
+
 def valuation_effect(pct: Optional[float]) -> Optional[tuple]:
     if pct is None:
         return None
@@ -96,7 +101,7 @@ def advise_equity(
         pct = valuation["percentile"]
         if effect == 0.0:
             where = (f"{valuation['label']} P/E {valuation['pe']:.1f} is near the middle of its range over the last {years} years "
-                     f"({pct:.0f}th percentile), so it looks {label}")
+                     f"({_ordinal(pct)} percentile), so it looks {label}")
         elif pct < 50:
             where = (f"{valuation['label']} P/E {valuation['pe']:.1f} is cheaper than {100 - pct:.0f}% of the last {years} years, "
                      f"so it looks {label}")

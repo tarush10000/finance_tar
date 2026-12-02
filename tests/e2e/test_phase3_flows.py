@@ -243,6 +243,10 @@ async def test_plan_onboarding_skip_edit_and_enter_all(monkeypatch, webhook):
     t = texts(r)
     assert "This month's plan: ₹25,000* (fixed)" in t and "Nifty 50 / large cap" in t and "Nifty 500: P/E 21.0" in t
     assert "takes the difference so your total stays ₹25,000" in t and "plan:menu" in buttons(r)
+    # gaps to what you actually run: the one flexi SIP is on/under plan, everything else is missing
+    assert "Gap to plan" in t and "5,000 a month against ₹25,000" in t and "short of" in t
+    assert "No SIP here yet" in t and "No SIP yet for:" in t and "no debt shortlist" in t
+    assert "find:run:gold" in buttons(r) and "find:run:large" in buttons(r) and "find:run:flexi" not in buttons(r)
 
     # edit one part: bad input is re-asked, good input is saved, others untouched
     r = await s.press("plan:edit:gold")

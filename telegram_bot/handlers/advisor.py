@@ -1,7 +1,7 @@
 """Phase 3 Telegram features: /advisor (SIP suggestions), /find (fund shortlists), /ideas (stock research list)."""
 
 import logging
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
@@ -189,6 +189,21 @@ def plan_menu_view(plan: Dict[str, float], note: str = "") -> tuple:
     return text, InlineKeyboardMarkup(rows)
 
 
+def gap_line(running: float, target: float) -> str:
+    """How what you actually run in SIPs compares with this month's suggested amount for the part."""
+    if running <= 0:
+        return f"⚠️ _No SIP here yet: your plan calls for {inr(target)} a month._"
+    diff = target - running
+    if abs(diff) < max(0.1 * target, 1):
+        return f"_You run {inr(running)} in SIPs here: on plan._"
+    if diff > 0:
+        return f"_You run {inr(running)} in SIPs here: {inr(diff)} short of {inr(target)}._"
+    return f"_You run {inr(running)} in SIPs here: {inr(-diff)} above {inr(target)}._"
+
+
+FIND_KEY = {"large": "large", "flexi": "flexi", "mid": "mid", "small": "small", "gold": "gold"}
+
+
 def format_plan(data: Dict[str, Any]) -> str:
     total = data["total"]
     lines = [f"📋 *This month's plan: {inr(total)}* (fixed)",
@@ -224,19 +239,29 @@ def format_plan(data: Dict[str, Any]) -> str:
         wanted = b.get("wanted")
         if wanted is not None and abs(wanted - b["suggested"]) >= 1 and b["key"] != "debt":
             lines.append("   • held back a little: the rest of the plan couldn't fund the full tilt")
-        if data["running_total"] > 0:
-            lines.append(f"   _You run {inr(b['running'])} a month in SIPs here._")
+        lines.append("   " + gap_line(b["running"], b["suggested"]))
+    missing = [b["label"] for b in data["buckets"] if b["running"] <= 0]
+    short = total - data["running_total"]
     if data["running_total"] > 0:
-        lines += ["", f"_Your active SIPs add up to {inr(data['running_total'])} a month; your plan is {inr(total)}._"]
+        lines += ["", f"*Gap to plan:* your active SIPs add up to {inr(data['running_total'])} a month against {inr(total)}"
+                      + (f" ({inr(short)} short)." if short >= 1 else ".")]
     elif not data.get("has_holdings"):
         lines += ["", "_No SIPs or holdings found yet: /zsync imports them from Zerodha, or use /addsip._"]
+    if data["running_total"] > 0 and missing:
+        lines.append(f"⚠️ No SIP yet for: {esc(', '.join(missing))}.")
+        if "Debt" in missing:
+            lines.append("_/find has no debt shortlist yet (debt funds can't be ranked by beating an index). Look for a low-cost, "
+                         "high-quality liquid, short-duration or target-maturity fund, or use PPF/FDs, then add it with /addsip "
+                         "so it counts here._")
     lines += ["", "_A tilt, not a prediction: markets can stay cheap or dear for years. You know your budget and instincts, "
                   "so adjust freely. Tracking aid, not financial advice._"]
     return "\n".join(lines)
 
 
-def plan_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
+def plan_keyboard(data: Optional[Dict[str, Any]] = None) -> InlineKeyboardMarkup:
+    finds = [InlineKeyboardButton(f"🔎 Find {b['label']} fund", callback_data=f"find:run:{FIND_KEY[b['key']]}")
+             for b in (data or {}).get("buckets", []) if b["running"] <= 0 and b["key"] in FIND_KEY]
+    return InlineKeyboardMarkup([finds[i:i + 2] for i in range(0, len(finds), 2)] + [
         [InlineKeyboardButton("✏️ Edit plan", callback_data="plan:menu"),
          InlineKeyboardButton("🔄 Refresh", callback_data="plan:open")],
         [InlineKeyboardButton("🧭 Per-SIP advice", callback_data="adv:open")],
@@ -248,7 +273,7 @@ async def _plan_view(chat_id: int) -> tuple:
     data = await AdvisorService(get_database()).advise_plan(chat_id)
     if data["plan"] is None:
         return plan_intro_view()
-    return format_plan(data), plan_keyboard()
+    return format_plan(data), plan_keyboard(data)
 
 
 async def save_plan(chat_id: int, plan: Dict[str, float]) -> Dict[str, float]:
