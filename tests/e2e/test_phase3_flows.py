@@ -238,15 +238,17 @@ async def test_plan_onboarding_skip_edit_and_enter_all(monkeypatch, webhook):
     assert all(f"plan:edit:{k}" in buttons(r) for k in ("large", "flexi", "mid", "small", "debt", "gold"))
     assert (await repo.get_or_create(4242)).plan["large"] == 10500.0
 
-    # this month's split: fixed total, debt absorbs, market lines shown
+    # this month's split: short plain-English reasons, one block per part, nothing technical
     r = await s.press("plan:open")
     t = texts(r)
-    assert "This month's plan: ₹25,000* (fixed)" in t and "Nifty 50 / large cap" in t and "Nifty 500: P/E 21.0" in t
-    assert "takes the difference so your total stays ₹25,000" in t and "plan:menu" in buttons(r)
-    # gaps to what you actually run: the one flexi SIP is on/under plan, everything else is missing
-    assert "Gap to plan" in t and "5,000 a month against ₹25,000" in t and "short of" in t
-    assert "No SIP here yet" in t and "No SIP yet for:" in t and "no debt shortlist" in t
-    assert "find:run:gold" in buttons(r) and "find:run:large" in buttons(r) and "find:run:flexi" not in buttons(r)
+    assert "Your plan: ₹25,000 a month" in t and "Nifty 50 / large cap" in t and "(P/E 21)" in t
+    assert "Takes up the difference so your total stays ₹25,000" in t and "plan:menu" in buttons(r)
+    assert "percentile" not in t and "52-week" not in t.replace("near its 52-week low", "")  # jargon stays out
+    assert t.count(chr(10) + chr(10)) >= 6  # a blank line between every block
+    # gaps to what you actually run: only the one flexi SIP exists
+    assert "Your SIPs today:* ₹5,000 of ₹25,000" in t and "⚠️ No SIP yet." in t and "short." in t
+    # a "pick a fund" button for every part that is short and has a shortlist (debt has none yet)
+    assert all(f"find:run:{k}" in buttons(r) for k in ("nifty50", "gold", "debt"))
 
     # edit one part: bad input is re-asked, good input is saved, others untouched
     r = await s.press("plan:edit:gold")
@@ -349,7 +351,57 @@ async def test_plan_gold_is_not_trimmed_when_price_is_not_high_and_buys_near_the
 
     monkeypatch.setattr(AdvisorService, "range_position", near_the_low)
     t = texts(await s.press("plan:open"))
-    assert "near the bottom of its 52-week" in t and "pausing the trim" in t
+    assert "Gold is near its 52-week low, so a bit more this month" in t
     m = re.search(r"Gold\*: ₹2,500 → \*₹([\d,]+)\*", t)
     assert m and int(m.group(1).replace(",", "")) > 2500  # leans towards buying
+    await s.close()
+
+
+@pytest.mark.asyncio
+async def test_find_debt_funds_list_and_outage(monkeypatch):
+    from backend.app.analysis.debt_screener import build_result
+    from backend.app.services.debt_screener_service import DebtScreenerService
+
+    def f(name, c3, c1, fall):
+        return {"name": name, "cagr3": c3, "cagr1": c1, "max_fall": fall}
+
+    result = build_result({
+        "liquid": [f("Edelweiss Liquid Fund - Direct Plan - Growth", 6.96, 6.59, 0.01),
+                   f("Tata Liquid Fund - Direct Plan - Growth Option", 6.91, 6.55, 0.01)],
+        "short": [f("ICICI Prudential Short Term Fund - Direct Plan - Growth", 7.48, 4.97, 0.64)],
+    })
+
+    async def ok(self):
+        return result
+
+    monkeypatch.setattr(DebtScreenerService, "screen", ok)
+    s = BotSession()
+    r = await s.say("/find")
+    assert "find:run:debt" in buttons(r)
+    r = await s.press("find:run:debt")
+    t = texts(r)
+    assert "Debt funds" in t and "Liquid" in t and "Edelweiss Liquid Fund" in t and "3Y 7.0% a year" in t
+    assert "Short duration" in t and "ICICI Prudential Short Term Fund" in t and "Money market" not in t  # empty kinds hidden
+    assert "Direct Plan" not in t and "find:chk" not in str(buttons(r)) and "find:menu" in buttons(r)  # tidy names, no stray buttons
+
+    async def boom(self):
+        raise RuntimeError("MFapi down")
+
+    monkeypatch.setattr(DebtScreenerService, "screen", boom)
+    r = await s.press("find:run:debt")
+    assert "Couldn't load debt funds" in texts(r)
+    await s.close()
+
+
+@pytest.mark.asyncio
+async def test_find_debt_shows_progress_while_the_list_is_still_being_gathered(monkeypatch):
+    from backend.app.services.debt_screener_service import DebtPending, DebtScreenerService
+
+    async def pending(self, budget_seconds=35.0):
+        raise DebtPending(36, 80)
+
+    monkeypatch.setattr(DebtScreenerService, "screen", pending)
+    s = BotSession()
+    r = await s.press("find:run:debt")
+    assert "Still gathering" in texts(r) and "36 of 80" in texts(r) and "find:run:debt" in buttons(r)
     await s.close()

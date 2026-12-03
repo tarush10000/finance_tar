@@ -105,6 +105,16 @@ async def market_monitor_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     await MarketMonitor(get_database()).run(context.bot)
 
 
+async def warm_debt_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Fill the debt-fund shortlist cache in the background (about 40 seconds, then valid for two days)."""
+    from backend.app.services.debt_screener_service import DebtScreenerService
+
+    try:
+        await DebtScreenerService(get_database()).screen()
+    except Exception as exc:
+        logger.info("Debt shortlist warm-up failed: %s", exc)
+
+
 async def cmd_cancel_idle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text("Nothing to cancel.")
 
@@ -178,6 +188,7 @@ def main() -> None:
     if app.job_queue:
         app.job_queue.run_repeating(poll_pending_alerts_job, interval=60, first=15)
         app.job_queue.run_repeating(market_monitor_job, interval=600, first=45)
+        app.job_queue.run_repeating(warm_debt_job, interval=6 * 3600, first=60)
 
     logger.info("Starting Telegram bot long polling...")
     app.run_polling(drop_pending_updates=True)

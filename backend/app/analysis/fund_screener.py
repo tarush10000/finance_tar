@@ -25,6 +25,8 @@ SCREENS: Dict[str, Dict[str, Any]] = {
                "benchmark": "Nifty Next 50 TRI", "single_plan": False},
     "gold": {"title": "Gold ETFs", "cat": 5, "sub": 38, "mode": "index", "benchmark": "Gold Index",
              "name_contains": "gold", "min_aum": MIN_AUM_CR_GOLD, "single_plan": True},
+    # debt funds are ranked by services/debt_screener_service.py from MFapi NAV history, not AMFI's feed
+    "debt": {"title": "Debt funds", "mode": "debt"},
 }
 
 

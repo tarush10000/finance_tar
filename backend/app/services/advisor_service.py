@@ -19,6 +19,9 @@ from backend.app.analysis.plan import (
     BUCKETS,
     VALUATION_KEY_BUCKET,
     clean_plan,
+    debt_reason,
+    equity_reason,
+    gold_reason,
     plan_total,
     rebalance,
 )
@@ -256,14 +259,25 @@ class AdvisorService:
 
         final = rebalance(plan, desired, flex)
         mine = await self.sips_by_bucket()
+        gold_range = await self.range_position(GOLD_PROXY) if plan.get("gold", 0) > 0 and flex else None
         buckets = []
         for key, label in BUCKETS.items():
             if plan[key] <= 0:
                 continue
             adv = advice.get(key)
+            diff = final[key] - plan[key]
+            tilts_on = flex > 0
+            if key == "debt":
+                why = debt_reason(diff, total)
+            elif key == "gold":
+                overweight = has_holdings and weights["gold"] > plan["gold"] / total * 100.0 + 3
+                why = gold_reason(gold_range, overweight, diff, tilts_on)
+            else:
+                near_high = bool(adv) and any(sig["name"] == "At its high" for sig in adv["signals"])
+                why = equity_reason(snaps.get(BUCKET_VALUATION_KEY[key]), near_high, tilts_on)
             buckets.append({
                 "key": key, "label": label, "plan": plan[key], "suggested": final[key],
-                "wanted": desired.get(key), "signals": adv["signals"] if adv else [],
+                "wanted": desired.get(key), "signals": adv["signals"] if adv else [], "why": why,
                 "running": mine.get(key, 0.0),
                 "valuation_label": (snaps.get(BUCKET_VALUATION_KEY.get(key, "")) or {}).get("label"),
             })

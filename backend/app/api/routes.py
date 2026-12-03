@@ -1,10 +1,14 @@
 """FastAPI REST endpoints for Investment Monitor."""
 
+import asyncio
+import logging
+import time
 import uuid
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel
 from telegram import Update
@@ -35,6 +39,7 @@ from backend.app.models.schemas import (
 from backend.app.services.portfolio_service import PortfolioService
 from backend.app.utils.market_calendar import today_ist
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -423,39 +428,94 @@ async def cron_evaluate_alerts() -> Dict[str, Any]:
     return {"status": "ok", "triggered": len(events), "delivered": delivered}
 
 
+# ---------------------------------------------------------------------------
+# Cron endpoints.  Response codes tell a monitor (cron-job.org, Vercel) what really happened:
+#   200  the job ran and did its work
+#   204  healthy, but nothing to do right now (market closed / not a trading day); reason in `X-Skip-Reason`
+#   401  wrong or missing secret
+#   502  the job ran but a required step failed (the body says which)
+#   503  the job can't run because of missing configuration (e.g. no Telegram token)
+# ---------------------------------------------------------------------------
+
+NIGHTLY_LIMIT_SECONDS = 52  # Vercel stops a function at 60s (vercel.json maxDuration): finish and answer before that
+CRON_RUN_KEEP_DAYS = 30
+
+
+def cron_skipped(reason: str) -> Response:
+    return Response(status_code=204, headers={"X-Cron-Result": "skipped", "X-Skip-Reason": reason})
+
+
+def cron_json(payload: Dict[str, Any], status_code: int = 200) -> JSONResponse:
+    return JSONResponse(payload, status_code=status_code)
+
+
+async def record_cron_run(job: str, status_code: int, payload: Dict[str, Any], started: float, request: Optional[Request] = None) -> None:
+    """Keep a short history of cron runs in MongoDB (see /api/v1/cron/status). Never lets bookkeeping fail a job."""
+    try:
+        db = get_database()
+        await db["cron_runs"].insert_one({
+            "job": job, "at": datetime.utcnow(), "http_status": status_code, "seconds": round(time.monotonic() - started, 1),
+            "triggered_by": (request.headers.get("user-agent", "")[:40] if request else ""), "result": payload,
+        })
+        await db["cron_runs"].delete_many({"at": {"$lt": datetime.utcnow() - timedelta(days=CRON_RUN_KEEP_DAYS)}})
+    except Exception as exc:
+        logger.info("Could not record cron run for %s: %s", job, exc)
+
+
 @router.get("/api/v1/cron/market-check", dependencies=[Depends(verify_cron_secret)])
-async def cron_market_check(force: bool = False) -> Dict[str, Any]:
+async def cron_market_check(request: Request, force: bool = False) -> Response:
     """Call every 10-15 minutes from an external scheduler (e.g. cron-job.org).
 
-    Exits immediately outside NSE market hours, so it is safe to schedule around the clock.
-    `?force=true` runs the check regardless of market hours (for testing).
+    200 = market open and the check ran; 204 = market closed (nothing to do, so safe to schedule around the clock);
+    502 = market open but the check failed. `?force=true` runs the check regardless of market hours (for testing).
     """
     from backend.app.alerts.market_monitor import MarketMonitor
     from backend.app.utils.market_calendar import is_market_open
 
     if not force and not is_market_open():
-        return {"status": "skipped", "reason": "market closed"}
+        return cron_skipped("market closed")
     settings = get_settings()
     if not settings.resolved_telegram_token:
-        return {"status": "skipped", "reason": "Telegram token not configured"}
+        return cron_json({"status": "error", "reason": "Telegram token not configured"}, 503)
     from telegram import Bot
 
-    bot = Bot(token=settings.resolved_telegram_token)
-    async with bot:
-        return await MarketMonitor(get_database()).run(bot, force=force)
+    started = time.monotonic()
+    try:
+        bot = Bot(token=settings.resolved_telegram_token)
+        async with bot:
+            result = await MarketMonitor(get_database()).run(bot, force=force)
+    except Exception as exc:
+        logger.exception("market-check failed")
+        payload = {"status": "error", "reason": f"{type(exc).__name__}: {exc}"}
+        await record_cron_run("market-check", 502, payload, started, request)
+        return cron_json(payload, 502)
+    await record_cron_run("market-check", 200, result, started, request)
+    return cron_json(result)
 
 
 @router.get("/api/v1/cron/nightly", dependencies=[Depends(verify_cron_secret)])
-async def cron_nightly() -> Dict[str, Any]:
-    """After-close job: refresh prices and NAVs (published ~9-11pm), indicators, snapshot, alerts, summary."""
+async def cron_nightly(request: Request) -> Response:
+    """After-close job. Order matters, because Vercel stops the function at 60 seconds:
+    1. the data the summary depends on (prices, NAVs, indicators, snapshot)   -> required
+    2. the daily summary, then SIP check-ins and alerts                       -> required
+    3. optional upkeep (valuation, fund ratings, stock ideas, debt shortlist)  -> only while time remains
+    """
     from backend.app.scheduler.jobs import SchedulerManager
     from backend.app.utils.market_calendar import is_trading_day
 
     if not is_trading_day(today_ist()):
-        return {"status": "skipped", "reason": "not a trading day"}
+        return cron_skipped("not a trading day")
+    started = time.monotonic()
+
+    def left() -> float:
+        return NIGHTLY_LIMIT_SECONDS - (time.monotonic() - started)
+
     db = get_database()
     mgr = SchedulerManager(db)
     steps: Dict[str, str] = {}
+    failed: List[str] = []
+
+    # 1. data the summary depends on
     for name, fn in (
         ("stocks", mgr.sync_stocks_job),
         ("funds", mgr.sync_funds_job),
@@ -463,83 +523,141 @@ async def cron_nightly() -> Dict[str, Any]:
         ("snapshot", mgr.portfolio_snapshot_job),
     ):
         try:
-            await fn()
+            await asyncio.wait_for(fn(), timeout=max(5.0, left() - 20))
             steps[name] = "ok"
-        except Exception as exc:  # one failing step must not block the summary
-            steps[name] = f"error: {exc}"
-    # background upkeep for the advisor, screener and stock ideas (each step is optional and time-boxed)
-    try:
-        from backend.app.services.valuation_service import ValuationService
+        except Exception as exc:  # one failing step must not stop the summary
+            steps[name] = f"error: {type(exc).__name__}: {exc}"
+            failed.append(name)
 
-        val = ValuationService(db)
-        await val.update_latest()
-        steps["valuation"] = "ok"
-    except Exception as exc:
-        steps["valuation"] = f"error: {exc}"
-    try:
-        from backend.app.services.advisor_service import AdvisorService
-
-        steps["scorecards_warmed"] = str(await AdvisorService(db).warm_scorecards(max_funds=2))
-    except Exception as exc:
-        steps["scorecards_warmed"] = f"error: {exc}"
-    try:
-        from backend.app.services.stock_ideas_service import StockIdeasService
-
-        steps["stock_ideas"] = str(await StockIdeasService(db).refresh_chunk(max_stocks=15, budget_seconds=20))
-    except Exception as exc:
-        steps["stock_ideas"] = f"error: {exc}"
+    # 2. messages: the summary first
     settings = get_settings()
-    if settings.resolved_telegram_token:
+    if not settings.resolved_telegram_token:
+        steps["telegram"] = "error: token not configured"
+        failed.append("telegram")
+    else:
         from telegram import Bot
         from telegram_bot.notifications.dispatcher import deliver_pending_alerts, send_daily_summary
 
         bot = Bot(token=settings.resolved_telegram_token)
         async with bot:
             try:
+                steps["summary_sent"] = str(await asyncio.wait_for(send_daily_summary(bot, db), timeout=max(5.0, left())))
+            except Exception as exc:
+                steps["summary_sent"] = f"error: {type(exc).__name__}: {exc}"
+                failed.append("summary_sent")
+            try:
                 from telegram_bot.handlers.advisor import send_sip_review
 
-                steps["sip_review_sent"] = str(await send_sip_review(bot, db))
+                steps["sip_review_sent"] = str(await asyncio.wait_for(send_sip_review(bot, db), timeout=max(5.0, left() - 10)))
             except Exception as exc:
-                steps["sip_review_sent"] = f"error: {exc}"
+                steps["sip_review_sent"] = f"error: {type(exc).__name__}: {exc}"
             try:
-                await AlertEngine(db).evaluate_all_active()
-                await deliver_pending_alerts(bot, db)
+                await asyncio.wait_for(AlertEngine(db).evaluate_all_active(), timeout=max(5.0, left() - 10))
+                await asyncio.wait_for(deliver_pending_alerts(bot, db), timeout=max(5.0, left() - 5))
                 steps["alerts"] = "ok"
             except Exception as exc:
-                steps["alerts"] = f"error: {exc}"
-            try:
-                steps["summary_sent"] = str(await send_daily_summary(bot, db))
-            except Exception as exc:
-                steps["summary_sent"] = f"error: {exc}"
-    return {"status": "ok", "job": "nightly", "steps": steps}
+                steps["alerts"] = f"error: {type(exc).__name__}: {exc}"
+
+    # 3. optional upkeep, only while there is time left; a failure here never changes the result
+    async def valuation() -> str:
+        from backend.app.services.valuation_service import ValuationService
+
+        await ValuationService(db).update_latest()
+        return "ok"
+
+    async def scorecards() -> str:
+        from backend.app.services.advisor_service import AdvisorService
+
+        return str(await AdvisorService(db).warm_scorecards(max_funds=2))
+
+    async def ideas() -> str:
+        from backend.app.services.stock_ideas_service import StockIdeasService
+
+        return str(await StockIdeasService(db).refresh_chunk(max_stocks=15, budget_seconds=min(20.0, max(1.0, left() - 8))))
+
+    async def debt() -> str:
+        from backend.app.services.debt_screener_service import DebtPending, DebtScreenerService
+
+        try:
+            res = await DebtScreenerService(db).screen(budget_seconds=max(5.0, left() - 8))
+        except DebtPending as pending:
+            return f"gathering ({pending.done}/{pending.total}), will continue tomorrow"
+        return str(sum(len(k["picks"]) for k in res["kinds"]))
+
+    for name, fn, needs in (("valuation", valuation, 5), ("scorecards_warmed", scorecards, 15),
+                            ("stock_ideas", ideas, 15), ("debt_funds", debt, 15)):
+        if left() < needs:
+            steps[name] = "skipped: out of time"
+            continue
+        try:
+            steps[name] = await asyncio.wait_for(fn(), timeout=max(3.0, left() - 3))
+        except Exception as exc:
+            steps[name] = f"error: {type(exc).__name__}: {exc}"
+
+    if failed:
+        payload = {"status": "error", "job": "nightly", "failed": failed, "steps": steps}
+        await record_cron_run("nightly", 502, payload, started, request)
+        return cron_json(payload, 502)
+    payload = {"status": "ok", "job": "nightly", "steps": steps}
+    await record_cron_run("nightly", 200, payload, started, request)
+    return cron_json(payload)
 
 
 @router.get("/api/v1/cron/weekly-digest", dependencies=[Depends(verify_cron_secret)])
-async def cron_weekly_digest() -> Dict[str, Any]:
+async def cron_weekly_digest(request: Request) -> Response:
     settings = get_settings()
     if not settings.resolved_telegram_token:
-        return {"status": "skipped", "reason": "Telegram token not configured"}
+        return cron_json({"status": "error", "reason": "Telegram token not configured"}, 503)
     from telegram import Bot
     from telegram_bot.notifications.dispatcher import send_weekly_digest
 
-    bot = Bot(token=settings.resolved_telegram_token)
-    async with bot:
-        sent = await send_weekly_digest(bot, get_database())
-    return {"status": "ok", "sent": sent}
+    started = time.monotonic()
+    try:
+        bot = Bot(token=settings.resolved_telegram_token)
+        async with bot:
+            sent = await send_weekly_digest(bot, get_database())
+    except Exception as exc:
+        logger.exception("weekly-digest failed")
+        payload = {"status": "error", "reason": f"{type(exc).__name__}: {exc}"}
+        await record_cron_run("weekly-digest", 502, payload, started, request)
+        return cron_json(payload, 502)
+    payload = {"status": "ok", "sent": sent}
+    await record_cron_run("weekly-digest", 200, payload, started, request)
+    return cron_json(payload)
 
 
 @router.get("/api/v1/cron/daily-summary", dependencies=[Depends(verify_cron_secret)])
-async def cron_daily_summary() -> Dict[str, Any]:
+async def cron_daily_summary(request: Request) -> Response:
+    """Send the daily summary on its own (the nightly job already does this; use this to re-send by hand)."""
     settings = get_settings()
     if not settings.resolved_telegram_token:
-        return {"status": "skipped", "reason": "Telegram token not configured"}
+        return cron_json({"status": "error", "reason": "Telegram token not configured"}, 503)
     from telegram import Bot
     from telegram_bot.notifications.dispatcher import send_daily_summary
 
-    bot = Bot(token=settings.resolved_telegram_token)
-    async with bot:
-        sent = await send_daily_summary(bot, get_database())
-    return {"status": "ok", "sent": sent}
+    started = time.monotonic()
+    try:
+        bot = Bot(token=settings.resolved_telegram_token)
+        async with bot:
+            sent = await send_daily_summary(bot, get_database())
+    except Exception as exc:
+        logger.exception("daily-summary failed")
+        payload = {"status": "error", "reason": f"{type(exc).__name__}: {exc}"}
+        await record_cron_run("daily-summary", 502, payload, started, request)
+        return cron_json(payload, 502)
+    payload = {"status": "ok", "sent": sent}
+    await record_cron_run("daily-summary", 200, payload, started, request)
+    return cron_json(payload)
+
+
+@router.get("/api/v1/cron/status", dependencies=[Depends(verify_cron_secret)])
+async def cron_status(limit: int = 20) -> Dict[str, Any]:
+    """The most recent cron runs (newest first): did the Vercel cron fire, how long it took, which step failed."""
+    docs = await get_database()["cron_runs"].find({}).sort("at", -1).to_list(max(1, min(limit, 100)))
+    runs = [{"job": d["job"], "at": d["at"].isoformat() + "Z", "http_status": d["http_status"], "seconds": d["seconds"],
+             "triggered_by": d.get("triggered_by", ""), "failed": (d.get("result") or {}).get("failed"),
+             "steps": (d.get("result") or {}).get("steps")} for d in docs]
+    return {"count": len(runs), "runs": runs}
 
 
 # ---------------------------------------------------------------------------

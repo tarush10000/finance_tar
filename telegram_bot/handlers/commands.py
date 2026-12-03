@@ -423,7 +423,7 @@ async def _settings_view(chat_id: int) -> Tuple[str, Any]:
     text = (
         f"⚙️ *SETTINGS*\n"
         f"Notifications: `{'ON' if s.notifications_enabled else 'OFF'}`\n"
-        f"Daily summary: `{'ON' if s.daily_summary_enabled else 'OFF'}` at `{s.daily_summary_time} IST`\n"
+        f"Daily summary: `{'ON' if s.daily_summary_enabled else 'OFF'}` (sent on trading days, about 11 pm IST, after fund prices update)\n"
         f"Default chart period: `{s.default_chart_period}`"
     )
     kb = InlineKeyboardMarkup(

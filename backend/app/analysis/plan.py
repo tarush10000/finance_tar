@@ -78,9 +78,9 @@ def _round_step(x: float) -> float:
 def rebalance(base: Dict[str, float], desired: Dict[str, float], flex: float) -> Dict[str, float]:
     """Turn the buckets' wished-for amounts into amounts that add up to exactly the same total as `base`.
 
-    `desired` holds what each non-debt bucket would like (from the advisor rules). Debt absorbs the difference, by up
-    to +/-100% of itself at the default flex (2x flex, capped at 100%). If it can't absorb it all, the tilts are scaled
-    back. Changes under 10% are ignored, and amounts move in ₹100 steps. Returns a full {bucket: amount}.
+    `desired` holds what each non-debt bucket would like (from the advisor rules). Debt absorbs the difference: it can
+    take on up to 2x flex of itself (at most +100%), but is only ever cut by your flex (50% by default), so a debt
+    part you've planned never disappears. If it can't absorb it all, the tilts are scaled back. Changes under 10% are ignored, and amounts move in ₹100 steps. Returns a full {bucket: amount}.
     """
     total = sum(base.values())
     funded = [k for k, v in base.items() if v > 0]
@@ -88,13 +88,13 @@ def rebalance(base: Dict[str, float], desired: Dict[str, float], flex: float) ->
         return dict(base)
 
     absorber = "debt" if base.get("debt", 0) > 0 else max(funded, key=lambda k: base[k])
-    cap = min(1.0, flex * 2) if absorber == "debt" else flex
+    room_up = base[absorber] * (min(1.0, flex * 2) if absorber == "debt" else flex)
+    room_down = base[absorber] * flex
     others = [k for k in funded if k != absorber]
 
     deltas = {k: desired.get(k, base[k]) - base[k] for k in others}
     net = sum(deltas.values())
-    room = base[absorber] * cap
-    absorbed = max(-room, min(room, -net))  # what the absorber can actually take on (negative = gives up)
+    absorbed = max(-room_down, min(room_up, -net))  # what the absorber can actually take on (negative = gives up)
     residual = net + absorbed               # > 0: others add more than can be funded; < 0: others free up too much
     if residual > 1e-9:
         pos = sum(d for d in deltas.values() if d > 0)
@@ -124,3 +124,48 @@ def rebalance(base: Dict[str, float], desired: Dict[str, float], flex: float) ->
         out[top] -= STEP
         out[absorber] += STEP
     return out
+
+
+# ---------------------------------------------------------------------------------------------- one-line reasons
+# The plan screen shows one short, plain sentence per part (the detailed signals stay available in the data).
+
+def equity_reason(valuation: Optional[Dict], near_high: bool, tilts_on: bool = True) -> str:
+    from backend.app.analysis.sip_advisor import valuation_effect
+
+    if not tilts_on:
+        return "Tilts are off, so this is just your plan."
+    if not valuation:
+        return "No market data right now, so no change."
+    pe, pct = valuation["pe"], valuation["percentile"]
+    if pct is None:
+        return f"Still building price history (P/E {pe:.0f}), so no change."
+    effect, _ = valuation_effect(pct)
+    if effect > 0 and near_high:
+        return f"Looks cheap (P/E {pe:.0f}), but the market is at its high, so no extra this month."
+    if effect > 0:
+        return f"Looks cheap (P/E {pe:.0f}), so a bit more this month."
+    if effect < 0:
+        return f"Looks expensive (P/E {pe:.0f}), so a bit less this month."
+    return f"Fairly priced (P/E {pe:.0f}), so no change."
+
+
+def gold_reason(range_pos: Optional[float], overweight: bool, diff: float, tilts_on: bool = True) -> str:
+    if not tilts_on:
+        return "Tilts are off, so this is just your plan."
+    if range_pos is None:
+        return "Can't read gold's price right now, so no change."
+    if diff > 0 and range_pos <= 0.2:
+        return "Gold is near its 52-week low, so a bit more this month."
+    if diff > 0:
+        return "You hold less gold than planned, so a bit more this month."
+    if diff < 0:
+        return "You hold more gold than planned and the price is high, so a bit less."
+    if overweight:
+        return "You hold plenty of gold, but the price isn't high, so no change."
+    return "No change this month."
+
+
+def debt_reason(diff: float, total: float) -> str:
+    if diff:
+        return f"Takes up the difference so your total stays ₹{total:,.0f}."
+    return "The steady part of your plan."

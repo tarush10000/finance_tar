@@ -75,9 +75,6 @@ def portfolio_keyboard() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton("🔄 Refresh", callback_data="nav:portfolio"),
-                InlineKeyboardButton("❓ What do these mean?", callback_data="learn:menu"),
-            ],
-            [
                 InlineKeyboardButton("🏠 Home", callback_data="nav:home"),
             ],
         ]

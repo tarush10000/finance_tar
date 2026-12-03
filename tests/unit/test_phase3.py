@@ -383,7 +383,7 @@ def test_gold_screen_and_every_screen_runs_on_empty_data():
             row("B Silver ETF", 25, 26, aum=1500, bench="Gold Index", single=True)]
     res = run_screen("gold", gold)
     assert [p["name"] for p in res["picks"]] == ["A Gold ETF"]  # name filter keeps non-gold out
-    for key in SCREENS:
+    for key in (k for k, spec in SCREENS.items() if spec["mode"] != "debt"):  # debt has its own service and tests
         out = run_screen(key, [])
         assert out["picks"] == [] and out["eligible"] == 0 and out["title"]
 

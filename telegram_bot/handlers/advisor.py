@@ -7,7 +7,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
 from backend.app.analysis.fund_screener import SCREENS
-from backend.app.analysis.plan import BUCKET_VALUATION_KEY, BUCKETS, DEFAULT_PLAN, clean_plan, plan_total
+from backend.app.analysis.plan import BUCKETS, DEFAULT_PLAN, clean_plan, plan_total
 from backend.app.analysis.sip_advisor import valuation_effect
 from backend.app.database.connection import get_database
 from backend.app.database.repositories import BotStateRepository
@@ -24,7 +24,6 @@ FLEX_CHOICES = (0, 25, 50, 75)
 GOLD_CHOICES = (5, 10, 15, 20)
 ACTION_ICON = {"increase": "🟢", "decrease": "🟠", "keep": "⚪"}
 HOME = [InlineKeyboardButton("🏠 Home", callback_data="nav:home")]
-BUCKET_BY_VALUATION = {v: k for k, v in BUCKET_VALUATION_KEY.items()}
 
 
 def display_name(name: str, limit: int = 40) -> str:
@@ -192,75 +191,50 @@ def plan_menu_view(plan: Dict[str, float], note: str = "") -> tuple:
 def gap_line(running: float, target: float) -> str:
     """How what you actually run in SIPs compares with this month's suggested amount for the part."""
     if running <= 0:
-        return f"⚠️ _No SIP here yet: your plan calls for {inr(target)} a month._"
+        return "⚠️ No SIP yet."
     diff = target - running
     if abs(diff) < max(0.1 * target, 1):
-        return f"_You run {inr(running)} in SIPs here: on plan._"
+        return f"You run {inr(running)}: on track."
     if diff > 0:
-        return f"_You run {inr(running)} in SIPs here: {inr(diff)} short of {inr(target)}._"
-    return f"_You run {inr(running)} in SIPs here: {inr(-diff)} above {inr(target)}._"
+        return f"You run {inr(running)}: {inr(diff)} short."
+    return f"You run {inr(running)}: {inr(-diff)} above."
 
 
-FIND_KEY = {"large": "large", "flexi": "flexi", "mid": "mid", "small": "small", "gold": "gold"}
+# plan part -> (/find shortlist to open, button label)
+FIND_BUTTON = {
+    "large": ("nifty50", "Nifty 50 funds"), "flexi": ("flexi", "Flexi cap funds"), "mid": ("mid", "Midcap funds"),
+    "small": ("small", "Smallcap funds"), "gold": ("gold", "Gold ETFs"), "debt": ("debt", "Debt funds"),
+}
+
+
+def needs_fund(b: Dict[str, Any]) -> bool:
+    """True when what you run in this part is clearly below this month's amount."""
+    return b["running"] < 0.9 * b["suggested"]
 
 
 def format_plan(data: Dict[str, Any]) -> str:
     total = data["total"]
-    lines = [f"📋 *This month's plan: {inr(total)}* (fixed)",
-             "_Small tilts around your plan based on the market. The total never changes: debt absorbs the difference._"]
-    flex = data["flex_pct"]
-    if not flex:
-        lines.append("_Tilts are switched off (⚙️ Limits in the advisor), so this is just your plan._")
-    snaps = data["valuation"]
-    shown = {b["key"] for b in data["buckets"]}
-    keys = [k for k in ("nifty50", "nifty500", "midcap150", "smallcap250")
-            if snaps.get(k) and BUCKET_BY_VALUATION[k] in shown]
-    if keys:
-        lines += ["", "*Is the market cheap or dear?*"]
-        for k in keys:
-            s = snaps[k]
-            if s["percentile"] is None:
-                lines.append(f"• {s['label']}: P/E {s['pe']:.1f} (history still building)")
-                continue
-            _, label = valuation_effect(s["percentile"])
-            lines.append(f"• {s['label']}: P/E {s['pe']:.1f}, {label} ({ordinal(s['percentile'])} percentile)")
-    lines += ["", "*Your split*"]
+    lines = [f"📋 *Your plan: {inr(total)} a month*",
+             "_The total stays fixed. Small tilts for the market; debt absorbs the difference._"]
     for b in data["buckets"]:
         diff = b["suggested"] - b["plan"]
         icon = "🟢" if diff > 0 else "🟠" if diff < 0 else "⚪"
-        if diff == 0:
-            lines.append(f"{icon} *{esc(b['label'])}*: keep {inr(b['plan'])}")
-        else:
-            lines.append(f"{icon} *{esc(b['label'])}*: {inr(b['plan'])} → *{inr(b['suggested'])}* ({diff / b['plan'] * 100:+.0f}%)")
-        for sig in b["signals"]:
-            lines.append(f"   • {esc(sig['text'])}")
-        if b["key"] == "debt" and diff != 0:
-            lines.append(f"   • takes the difference so your total stays {inr(total)}")
-        wanted = b.get("wanted")
-        if wanted is not None and abs(wanted - b["suggested"]) >= 1 and b["key"] != "debt":
-            lines.append("   • held back a little: the rest of the plan couldn't fund the full tilt")
-        lines.append("   " + gap_line(b["running"], b["suggested"]))
-    missing = [b["label"] for b in data["buckets"] if b["running"] <= 0]
+        head = (f"{icon} *{esc(b['label'])}*: keep {inr(b['plan'])}" if diff == 0 else
+                f"{icon} *{esc(b['label'])}*: {inr(b['plan'])} → *{inr(b['suggested'])}*")
+        lines += ["", head, esc(b["why"]), gap_line(b["running"], b["suggested"])]
     short = total - data["running_total"]
     if data["running_total"] > 0:
-        lines += ["", f"*Gap to plan:* your active SIPs add up to {inr(data['running_total'])} a month against {inr(total)}"
-                      + (f" ({inr(short)} short)." if short >= 1 else ".")]
+        lines += ["", f"*Your SIPs today:* {inr(data['running_total'])} of {inr(total)}"
+                      + (f" ({inr(short)} short)" if short >= 1 else "")]
     elif not data.get("has_holdings"):
-        lines += ["", "_No SIPs or holdings found yet: /zsync imports them from Zerodha, or use /addsip._"]
-    if data["running_total"] > 0 and missing:
-        lines.append(f"⚠️ No SIP yet for: {esc(', '.join(missing))}.")
-        if "Debt" in missing:
-            lines.append("_/find has no debt shortlist yet (debt funds can't be ranked by beating an index). Look for a low-cost, "
-                         "high-quality liquid, short-duration or target-maturity fund, or use PPF/FDs, then add it with /addsip "
-                         "so it counts here._")
-    lines += ["", "_A tilt, not a prediction: markets can stay cheap or dear for years. You know your budget and instincts, "
-                  "so adjust freely. Tracking aid, not financial advice._"]
+        lines += ["", "_No SIPs found yet: /zsync imports them from Zerodha, or use /addsip._"]
+    lines += ["", "_A guide, not advice. Markets can stay cheap or dear for years._"]
     return "\n".join(lines)
 
 
 def plan_keyboard(data: Optional[Dict[str, Any]] = None) -> InlineKeyboardMarkup:
-    finds = [InlineKeyboardButton(f"🔎 Find {b['label']} fund", callback_data=f"find:run:{FIND_KEY[b['key']]}")
-             for b in (data or {}).get("buckets", []) if b["running"] <= 0 and b["key"] in FIND_KEY]
+    finds = [InlineKeyboardButton(f"🔎 {FIND_BUTTON[b['key']][1]}", callback_data=f"find:run:{FIND_BUTTON[b['key']][0]}")
+             for b in (data or {}).get("buckets", []) if needs_fund(b) and FIND_BUTTON[b["key"]][0] in SCREENS]
     return InlineKeyboardMarkup([finds[i:i + 2] for i in range(0, len(finds), 2)] + [
         [InlineKeyboardButton("✏️ Edit plan", callback_data="plan:menu"),
          InlineKeyboardButton("🔄 Refresh", callback_data="plan:open")],
@@ -361,7 +335,7 @@ async def _advisor_settings_view(chat_id: int) -> tuple:
 # ----------------------------------------------------------------------------- fund finder
 
 
-FIND_ROWS = (("large", "flexi"), ("mid", "small"), ("elss", "nifty50"), ("next50", "gold"))
+FIND_ROWS = (("large", "flexi"), ("mid", "small"), ("elss", "nifty50"), ("next50", "gold"), ("debt",))
 
 
 def find_menu() -> tuple:
@@ -374,6 +348,22 @@ def find_menu() -> tuple:
     rows = [[InlineKeyboardButton(SCREENS[k]["title"], callback_data=f"find:run:{k}") for k in row] for row in FIND_ROWS]
     rows.append(HOME)
     return text, InlineKeyboardMarkup(rows)
+
+
+def format_debt(res: Dict[str, Any]) -> str:
+    lines = ["🔎 *Debt funds*",
+             "_Bigger fund houses only. Ranked by 3-year return among funds that never had a bad fall._"]
+    if res.get("empty"):
+        return "\n".join(lines + ["", "No fund passed the checks right now. Try again later."])
+    for kind in res["kinds"]:
+        if not kind["picks"]:
+            continue
+        lines += ["", f"*{esc(kind['title'])}*: {esc(kind['blurb'])}"]
+        for i, p in enumerate(kind["picks"], 1):
+            one = f" · 1Y {p['cagr1']:.1f}%" if p.get("cagr1") is not None else ""
+            lines += ["", f"{i}. *{esc(display_name(p['name'], 38))}*", f"   3Y {p['cagr3']:.1f}% a year{one}"]
+    lines += ["", "_Look at the fund's size and cost before investing. Past returns don't guarantee future ones._"]
+    return "\n".join(lines)
 
 
 def format_screen(res: Dict[str, Any]) -> str:
@@ -508,7 +498,27 @@ async def handle_phase3_callback(update: Update, context: ContextTypes.DEFAULT_T
         key = data.split(":", 2)[2]
         if key not in SCREENS:
             return
-        await _edit(query, "⏳ Ranking funds…")
+        await _edit(query, "⏳ Ranking debt funds (this can take up to a minute)…" if key == "debt" else "⏳ Ranking funds…")
+        if key == "debt":
+            from backend.app.services.debt_screener_service import DebtPending, DebtScreenerService
+
+            try:
+                res = await DebtScreenerService(db).screen()
+            except DebtPending as pending:
+                again = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Check again", callback_data="find:run:debt")],
+                                              [InlineKeyboardButton("⬅️ Other types", callback_data="find:menu")], HOME])
+                got = f" ({pending.done} of {pending.total} funds checked)" if pending.total else ""
+                await _edit(query, f"⏳ Still gathering the debt fund data{got}. Tap *Check again* in a minute.",
+                            reply_markup=again, parse_mode="Markdown")
+                return
+            except Exception as exc:
+                logger.warning("Debt screener failed: %s", exc, exc_info=True)
+                await _edit(query, "Couldn't load debt funds right now. Try again in a minute.",
+                            reply_markup=InlineKeyboardMarkup([HOME]))
+                return
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Other types", callback_data="find:menu")], HOME])
+            await _edit(query, format_debt(res), reply_markup=kb, parse_mode="Markdown")
+            return
         try:
             res = await ScreenerService(db).screen(key)
         except Exception as exc:
