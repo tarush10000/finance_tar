@@ -37,7 +37,7 @@ class MfapiProvider(MarketDataProvider):
     BASE_URL = "https://api.mfapi.in"
 
     def __init__(self, rate_limiter: Optional[ProviderRateLimiter] = None) -> None:
-        self.rate_limiter = rate_limiter or ProviderRateLimiter("mfapi", per_minute=30, per_day=5000)
+        self.rate_limiter = rate_limiter or ProviderRateLimiter("mfapi", per_minute=120, per_day=20000)
 
     @staticmethod
     def _scheme_code(instrument: Instrument) -> str:

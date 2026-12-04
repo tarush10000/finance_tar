@@ -1,6 +1,7 @@
 """Import Zerodha demat holdings (stocks + ETFs) and mutual fund holdings into the ledger."""
 
 import difflib
+import asyncio
 import logging
 from datetime import datetime
 from decimal import Decimal
@@ -118,11 +119,14 @@ class ZerodhaSync:
             logger.info("Zerodha MF holdings unavailable: %s", exc)
             mf_rows = []
             report["unmatched"].append(f"Mutual funds skipped: {exc}")
-        for h in mf_rows:
+        mf_rows = [h for h in mf_rows if Decimal(str(h.get("quantity", 0))) > 0]
+        # match all funds at once (each match is several MFapi requests), not one after another
+        matched = await asyncio.gather(*[self._match_fund(h) for h in mf_rows], return_exceptions=True)
+        for h, inst in zip(mf_rows, matched):
             qty = Decimal(str(h.get("quantity", 0)))
-            if qty <= 0:
-                continue
-            inst = await self._match_fund(h)
+            if isinstance(inst, Exception):
+                logger.info("Fund match failed for %s: %s", h.get("fund"), inst)
+                inst = None
             if not inst:
                 report["unmatched"].append(f"MF: {h.get('fund', h.get('tradingsymbol'))}")
                 continue
@@ -225,6 +229,21 @@ class ZerodhaSync:
         last = float(h.get("last_price") or 0)
         if not fund_name:
             return None
+        # remembered from an earlier sync: no searching needed (this is what keeps repeat syncs fast)
+        map_key = isin or f"name:{fund_name.strip().lower()}"  # SIP rows may come without an ISIN
+        known = await self.db["zerodha_fund_map"].find_one({"_id": map_key})
+        if known:
+            inst = await self.resolver.ensure_fund(known["scheme_code"], known.get("scheme_name"))
+            if inst:
+                return inst
+        inst = await self._search_fund(fund_name, isin, last)
+        if inst:
+            await self.db["zerodha_fund_map"].update_one(
+                {"_id": map_key}, {"$set": {"_id": map_key, "scheme_code": inst.id.replace("mf_", ""), "scheme_name": inst.company_name}},
+                upsert=True)
+        return inst
+
+    async def _search_fund(self, fund_name: str, isin: str, last: float) -> Optional[Instrument]:
         results = await self.resolver.search_funds(fund_name)
         if not results:
             return None
@@ -233,12 +252,18 @@ class ZerodhaSync:
         def name_score(r: Dict[str, Any]) -> float:
             return difflib.SequenceMatcher(None, want, r["scheme_name"].lower()).ratio()
 
-        candidates = [r for r in sorted(results, key=name_score, reverse=True)[:12] if name_score(r) >= 0.6]
+        candidates = [r for r in sorted(results, key=name_score, reverse=True)[:8] if name_score(r) >= 0.6]
         best, best_gap = None, None
-        for r in candidates:
+
+        async def latest(r: Dict[str, Any]) -> Any:
             try:
-                info = await self.resolver.mfapi.get_scheme_latest(r["scheme_code"])
+                return await self.resolver.mfapi.get_scheme_latest(r["scheme_code"])
             except Exception:
+                return None
+
+        infos = await asyncio.gather(*[latest(r) for r in candidates])  # the candidates are independent: ask together
+        for r, info in zip(candidates, infos):
+            if not info:
                 continue
             meta, nav = info["meta"], info["nav"]
             if isin and isin in (meta.get("isin_growth"), meta.get("isin_div_reinvestment")):

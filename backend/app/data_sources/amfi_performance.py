@@ -23,6 +23,7 @@ HEADERS = {
     "Accept": "application/json",
 }
 CACHE_HOURS = 20
+STALE_DAYS = 30  # if AMFI is down, a saved copy up to this old is better than an error
 _FIELDS = {  # short name -> AMFI field stem (suffix Direct / Regular is added)
     "r1": "return1Year", "r3": "return3Year", "r5": "return5Year", "r10": "return10Year",
     "ir3": "ir3Yr", "ir5": "ir5Yr", "nav": "nav",
@@ -52,6 +53,7 @@ class AmfiPerformanceProvider:
     def __init__(self, db: Any = None, transport: Optional[httpx.AsyncBaseTransport] = None) -> None:
         self.cache = db["performance_cache"] if db is not None else None
         self._transport = transport
+        self.stale_since: Optional[datetime] = None  # set when the last fetch had to use an old saved copy
 
     async def _post(self, c: httpx.AsyncClient, category: int, sub_category: int, report_date: str) -> Any:
         """One request, retrying AMFI's occasional 429/5xx and dropped connections a couple of times."""
@@ -77,20 +79,30 @@ class AmfiPerformanceProvider:
     async def fetch(self, category: int, sub_category: int) -> List[Dict[str, Any]]:
         """Compact rows for one AMFI sub-category (cached ~a day). Raises on network failure."""
         key = f"{category}:{sub_category}"
-        if self.cache is not None:
-            doc = await self.cache.find_one({"_id": key})
-            if doc and doc.get("at") and doc["at"] > datetime.utcnow() - timedelta(hours=CACHE_HOURS):
-                return doc["rows"]
+        self.stale_since = None
+        doc = await self.cache.find_one({"_id": key}) if self.cache is not None else None
+        if doc and doc.get("at") and doc["at"] > datetime.utcnow() - timedelta(hours=CACHE_HOURS):
+            return doc["rows"]
         rows: List[Dict[str, Any]] = []
-        # the newest day is published progressively (a partial list, missing whole fund groups), so start 2 days back
-        d = latest_trading_day(today_ist() - timedelta(days=2))
-        async with httpx.AsyncClient(headers=HEADERS, timeout=60.0, transport=self._transport) as c:
-            for _ in range(5):  # AMFI publishes with a lag: walk back to the latest date that has data
-                data = await self._post(c, category, sub_category, d.strftime("%d-%b-%Y"))
-                rows = compact(data if isinstance(data, list) else [])
-                if rows:
-                    break
-                d = latest_trading_day(d - timedelta(days=1))
+        failure: Optional[Exception] = None
+        try:
+            # the newest day is published progressively (a partial list, missing whole fund groups), so start 2 days back
+            d = latest_trading_day(today_ist() - timedelta(days=2))
+            async with httpx.AsyncClient(headers=HEADERS, timeout=60.0, transport=self._transport) as c:
+                for _ in range(5):  # AMFI publishes with a lag: walk back to the latest date that has data
+                    data = await self._post(c, category, sub_category, d.strftime("%d-%b-%Y"))
+                    rows = compact(data if isinstance(data, list) else [])
+                    if rows:
+                        break
+                    d = latest_trading_day(d - timedelta(days=1))
+        except (httpx.HTTPError, ValueError) as exc:
+            failure = exc
+        if not rows and doc and doc.get("rows") and doc.get("at") and doc["at"] > datetime.utcnow() - timedelta(days=STALE_DAYS):
+            logger.warning("AMFI performance feed unavailable (%s); using the copy saved %s", failure or "no data", doc["at"])
+            self.stale_since = doc["at"]
+            return doc["rows"]
+        if failure is not None:
+            raise failure
         if self.cache is not None and rows:
             await self.cache.update_one(
                 {"_id": key}, {"$set": {"_id": key, "at": datetime.utcnow(), "rows": rows}}, upsert=True

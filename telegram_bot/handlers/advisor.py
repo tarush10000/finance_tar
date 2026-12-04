@@ -379,6 +379,8 @@ def format_screen(res: Dict[str, Any]) -> str:
             f"_{res['eligible']} qualifying options. The best and worst differ by only {res['spread']:.2f}% a year, "
             "so choose a Direct plan from a large fund house and don't agonise._"
         )
+    if res.get("stale_since"):
+        lines.append(f"_⚠️ AMFI's site isn't responding, so these figures are from {res['stale_since']}._")
     lines.append("")
     for i, p in enumerate(res["picks"], 1):
         held = " ✅ _you hold this_" if p.get("held") else ""
@@ -523,14 +525,19 @@ async def handle_phase3_callback(update: Update, context: ContextTypes.DEFAULT_T
             res = await ScreenerService(db).screen(key)
         except Exception as exc:
             logger.warning("Screener failed: %s", exc, exc_info=True)
-            await _edit(query, "Couldn't reach AMFI's data right now. Try again in a minute.", reply_markup=InlineKeyboardMarkup([HOME]))
+            await _edit(query, "AMFI's data site is down right now and I have no saved copy of this list yet. Try again later, or pick another type.", reply_markup=InlineKeyboardMarkup([HOME]))
             return
         await _edit(query, format_screen(res), reply_markup=screen_keyboard(res), parse_mode="Markdown")
     elif data.startswith("find:chk:"):
         from telegram_bot.handlers.commands import _send_scorecard
 
         _, _, key, idx = data.split(":")
-        res = await ScreenerService(db).screen(key)
+        try:
+            res = await ScreenerService(db).screen(key)
+        except Exception as exc:
+            logger.warning("Screener failed: %s", exc, exc_info=True)
+            await query.message.reply_text("AMFI's data site is down right now. Try again later.")
+            return
         try:
             name = res["picks"][int(idx)]["name"]
         except (IndexError, ValueError):

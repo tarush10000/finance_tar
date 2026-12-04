@@ -396,7 +396,19 @@ async def telegram_webhook(
     ptb_app = build_telegram_application(token, webhook_mode=True)
     async with ptb_app:
         update = Update.de_json(body, ptb_app.bot)
-        await ptb_app.process_update(update)
+        try:
+            # Vercel kills the function at 60s, and Telegram re-sends any update that isn't answered with a 200:
+            # a slow command would then run again and again. Give up cleanly before that and tell the user.
+            await asyncio.wait_for(ptb_app.process_update(update), timeout=WEBHOOK_LIMIT_SECONDS)
+        except asyncio.TimeoutError:
+            logger.warning("Telegram update %s took over %ss; answered 200 so Telegram does not resend it",
+                           body.get("update_id"), WEBHOOK_LIMIT_SECONDS)
+            try:
+                target = update.effective_message or (update.callback_query.message if update.callback_query else None)
+                if target:
+                    await target.reply_text("⏱ That took too long and was stopped. Tap it once more; steps already finished are kept, so it goes faster.")
+            except Exception:
+                pass
     return {"ok": True}
 
 
@@ -437,6 +449,7 @@ async def cron_evaluate_alerts() -> Dict[str, Any]:
 #   503  the job can't run because of missing configuration (e.g. no Telegram token)
 # ---------------------------------------------------------------------------
 
+WEBHOOK_LIMIT_SECONDS = 50  # answer Telegram before Vercel's 60s kill
 NIGHTLY_LIMIT_SECONDS = 52  # Vercel stops a function at 60s (vercel.json maxDuration): finish and answer before that
 CRON_RUN_KEEP_DAYS = 30
 

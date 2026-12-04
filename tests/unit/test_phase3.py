@@ -426,6 +426,27 @@ async def test_performance_provider_walks_back_to_a_date_with_data_retries_and_c
     assert await prov.fetch(1, 3) == rows and len(calls) == n  # served from cache
 
 
+@pytest.mark.asyncio
+async def test_performance_provider_uses_an_old_saved_copy_when_amfi_is_down():
+    from datetime import datetime, timedelta
+
+    def down(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(503)
+
+    rows = [{"name": "Saved small cap", "aum": 5000}]
+    db = InMemoryDatabase()
+    await db["performance_cache"].update_one(
+        {"_id": "1:6"}, {"$set": {"_id": "1:6", "at": datetime.utcnow() - timedelta(days=2), "rows": rows}}, upsert=True)
+    prov = AmfiPerformanceProvider(db, transport=httpx.MockTransport(down))
+    assert await prov.fetch(1, 6) == rows and prov.stale_since is not None  # expired but AMFI is down: serve it, flagged
+    with pytest.raises(httpx.HTTPError):
+        await prov.fetch(1, 5)  # nothing saved for this one: a real error
+    assert prov.stale_since is None
+    await db["performance_cache"].update_one({"_id": "1:6"}, {"$set": {"at": datetime.utcnow() - timedelta(days=60)}})
+    with pytest.raises(httpx.HTTPError):
+        await prov.fetch(1, 6)  # too old to trust
+
+
 # ----------------------------------------------------------------------------------- stock screen
 
 

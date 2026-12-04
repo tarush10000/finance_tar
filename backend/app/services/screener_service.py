@@ -31,4 +31,5 @@ class ScreenerService:
         for pick in result["picks"]:
             pick["held"] = _word_set(normalize_scheme_name(pick["name"])) in held
         result["empty"] = not rows
+        result["stale_since"] = self.provider.stale_since.date().isoformat() if self.provider.stale_since else None
         return result

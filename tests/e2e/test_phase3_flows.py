@@ -173,7 +173,7 @@ async def test_gold_find_has_no_scorecard_button_and_data_outage_is_handled(monk
 
     monkeypatch.setattr(AmfiPerformanceProvider, "fetch", boom)
     r = await s.press("find:run:large")
-    assert "reach AMFI" in texts(r)
+    assert "AMFI's data site is down" in texts(r)
     await s.close()
 
 
