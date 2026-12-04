@@ -70,6 +70,14 @@ def asset_class(inst: Instrument) -> str:
     return "equity"
 
 
+MONTHLY_FACTOR = {"WEEKLY": 52 / 12, "QUARTERLY": 1 / 3}
+
+
+def monthly_amount(sip: SipSchedule) -> float:
+    """What a SIP puts in per month: weekly instalments add up (52/12 a month), quarterly ones spread out."""
+    return float(sip.amount) * MONTHLY_FACTOR.get(sip.frequency.value, 1.0)
+
+
 def next_sip_date(sip: SipSchedule, today: date) -> Optional[date]:
     if sip.next_instalment:
         try:
@@ -222,7 +230,7 @@ class AdvisorService:
                 bucket = "debt"
             else:
                 bucket = VALUATION_KEY_BUCKET[valuation_key_for(inst.category, inst.company_name)]
-            out[bucket] += float(sip.amount)
+            out[bucket] += monthly_amount(sip)
         return out
 
     async def advise_plan(self, chat_id: int) -> Dict[str, Any]:
